@@ -118,12 +118,35 @@ export function t3Adapter({ mcp: rawMcp, policy, log, projectionTokenPath, proje
     },
     // Incremental activity read (#113): keeps a bounded cache of recentRuns' items and a safe cursor past all
     // terminal runs, so steady-state and in-flight steps only fetch new or mutable tail items instead of paging the
-    // full thread history. Falls back to a full read on restart, thread switch, or any pagination/count inconsistency.
+    // full thread history. If a run transitions from active to terminal between read pages, refreshes that run's
+    // earlier items before exposing it as terminal or advancing the cursor. Falls back to a full read on restart,
+    // thread switch, or any pagination/count inconsistency.
     async read(threadId: string): Promise<ThreadRead> {
-      const readPages = async (startAfter: number): Promise<{ head: ThreadRead; fetched: ReadItem[] }> => {
+      const activeRunsOf = (page: ThreadRead): Set<string> => {
+        const active = new Set<string>();
+        if (typeof page.thread?.activeRunId === "string" && page.thread.activeRunId) active.add(page.thread.activeRunId);
+        for (const r of page.recentRuns ?? []) {
+          if (!TERMINAL_RUN_STATUS.has(r.status)) active.add(r.runId);
+        }
+        return active;
+      };
+      const isTerminalIn = (page: ThreadRead, runId: string): boolean => {
+        if (page.thread?.activeRunId === runId) return false;
+        const r = (page.recentRuns ?? []).find((x) => x.runId === runId);
+        return Boolean(r && TERMINAL_RUN_STATUS.has(r.status));
+      };
+      const readPages = async (startAfter: number): Promise<{ head: ThreadRead; fetched: ReadItem[]; refreshFrom: number | null }> => {
         const fetched: ReadItem[] = [];
         let head: ThreadRead | undefined;
         let afterPosition = startAfter;
+        const activeOnEarlierPage = new Set<string>();
+        const earlierRunMinPos = new Map<string, number | null>();
+        const recordEarlierRun = (runId: string, pos: number | null) => {
+          const prevMin = earlierRunMinPos.get(runId);
+          if (prevMin === undefined) earlierRunMinPos.set(runId, pos);
+          else if (pos === null || prevMin === null) earlierRunMinPos.set(runId, null);
+          else if (pos < prevMin) earlierRunMinPos.set(runId, pos);
+        };
         for (;;) {
           const page: ThreadRead = await call("t3_thread_read", {
             threadId, view: "activity", limit: 100, runLimit: 50, maxCharsPerItem: 50_000, afterPosition,
@@ -131,16 +154,52 @@ export function t3Adapter({ mcp: rawMcp, policy, log, projectionTokenPath, proje
           head = head
             ? { ...head, ...page, thread: page.thread ?? head.thread, recentRuns: page.recentRuns ?? head.recentRuns }
             : page;
-          fetched.push(...(page.items ?? []));
-          if (!page.hasMore) return { head, fetched };
+          const pageItems = page.items ?? [];
+          fetched.push(...pageItems);
+          if (!page.hasMore) break;
+          for (const runId of activeRunsOf(page)) activeOnEarlierPage.add(runId);
+          for (const it of pageItems) {
+            if (typeof it.runId !== "string" || !it.runId) continue;
+            recordEarlierRun(it.runId, hasValidPosition(it) ? it.position : null);
+            if (!isTerminalIn(page, it.runId) && typeof it.status === "string" && it.status.length > 0 && !TERMINAL_RUN_STATUS.has(it.status)) {
+              activeOnEarlierPage.add(it.runId);
+            }
+          }
           if (typeof page.nextPosition !== "number" || page.nextPosition <= afterPosition) {
             throw new Error("t3_thread_read: pagination did not advance");
           }
           afterPosition = page.nextPosition;
         }
+        let refreshFrom: number | null = null;
+        for (const runId of activeOnEarlierPage) {
+          if (!isTerminalIn(head, runId) || !earlierRunMinPos.has(runId)) continue;
+          const minPos = earlierRunMinPos.get(runId)!;
+          const target = minPos === null ? -1 : Math.max(-1, minPos - 1);
+          if (refreshFrom === null || target < refreshFrom) refreshFrom = target;
+        }
+        return { head, fetched, refreshFrom };
+      };
+      const readConsistentPages = async (startAfter: number): Promise<{ head: ThreadRead; fetched: ReadItem[] }> => {
+        let { head, fetched, refreshFrom } = await readPages(startAfter);
+        for (let pass = 0; refreshFrom !== null && pass < 3; pass++) {
+          const target = refreshFrom;
+          const refreshed = await readPages(target);
+          head = refreshed.head;
+          if (target === -1 || !fetched.every(hasValidPosition) || !refreshed.fetched.every(hasValidPosition)) {
+            fetched = refreshed.fetched;
+          } else {
+            fetched = [
+              ...fetched.filter((it) => (it as ReadItem & { position: number }).position <= target),
+              ...refreshed.fetched,
+            ];
+          }
+          refreshFrom = refreshed.refreshFrom;
+        }
+        if (refreshFrom !== null) throw new Error("t3_thread_read: run completed mid-pagination");
+        return { head, fetched };
       };
       const readFull = async (): Promise<ThreadRead> => {
-        const { head, fetched } = await readPages(-1);
+        const { head, fetched } = await readConsistentPages(-1);
         if (fetched.length > 0 && !fetched.every(hasValidPosition)) {
           // Response omits per-item positions (e.g. minimal mock): return items as-is without incremental caching.
           readCache = null;
@@ -163,7 +222,7 @@ export function t3Adapter({ mcp: rawMcp, policy, log, projectionTokenPath, proje
       if (!prev || prev.threadId !== threadId) return readFull();
       let head: ThreadRead, fetched: ReadItem[];
       try {
-        ({ head, fetched } = await readPages(prev.safePosition));
+        ({ head, fetched } = await readConsistentPages(prev.safePosition));
       } catch (e) {
         if (e instanceof Error && e.message === "t3_thread_read: pagination did not advance") {
           readCache = null;

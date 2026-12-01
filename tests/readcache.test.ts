@@ -340,3 +340,84 @@ test("ESCALATED BATCH IDLE CADENCE (#113): escalated-only conversation reports i
   const rNext = await bot.step();
   assert.equal(rNext.phase, "sent", "buffered message sends immediately once resolved batch settles");
 });
+
+test("MID-PAGINATION COMPLETION (#113): when a run completes between read pages, adapter refreshes that run's earlier items before returning terminal status or advancing the cursor", async () => {
+  // Build 1 completed run (95 items: positions 0..94) + 1 active run r2 starting at position 95 (items 95..104 -> spans page 1 and page 2!)
+  const hist = makeHistory(1, 95, "t-race");
+  const run2 = "run:t-race:ordinal:2";
+  hist.runs.push({ runId: run2, ordinal: 2, status: "running" });
+  hist.items.push(
+    { type: "user_message", runId: run2, messageId: "m-race-2", text: "prompt", textTruncated: false, nextTextOffset: null }, // pos 95
+    { type: "reasoning", runId: run2, status: "completed", text: "step 1", textTruncated: false, nextTextOffset: null }, // pos 96
+    { type: "reasoning", runId: run2, status: "completed", text: "step 2", textTruncated: false, nextTextOffset: null }, // pos 97
+    { type: "assistant_message", runId: run2, status: "running", text: "partial", textTruncated: false, nextTextOffset: null }, // pos 98 (on page 1!)
+    { type: "reasoning", runId: run2, status: "completed", text: "step 3", textTruncated: false, nextTextOffset: null }, // pos 99
+    { type: "dynamic_tool", runId: run2, status: "running", text: "{\"toolName\":\"x\"}", textTruncated: false, nextTextOffset: null }, // pos 100 (on page 2!)
+  );
+
+  let mutatedOnPage2 = false;
+  const fake = pagedMcp({ "t-race": hist });
+  const baseCall = fake.mcp.call.bind(fake.mcp);
+  const raceMcp = {
+    ...fake.mcp,
+    async call(name: string, args: Record<string, unknown> = {}) {
+      // Simulate r2 finishing between page 1 (afterPosition: -1 -> 0..99) and page 2 (afterPosition: 99 -> 100..)
+      if (name === "t3_thread_read" && args.afterPosition === 99 && !mutatedOnPage2) {
+        mutatedOnPage2 = true;
+        hist.items[98] = { type: "assistant_message", runId: run2, status: "completed", text: "final", textTruncated: false, nextTextOffset: null };
+        hist.items[100] = { type: "dynamic_tool", runId: run2, status: "completed", text: "{\"toolName\":\"x\"}", textTruncated: false, nextTextOffset: null };
+        hist.runs[1].status = "completed";
+      }
+      return baseCall(name, args);
+    },
+  };
+
+  const adapter = t3Adapter({
+    mcp: raceMcp,
+    policy: { projectId: P, instanceId: I, boundThread: () => "t-race" },
+    log: memoryLog(),
+    projection: async () => ({ runs: [] }),
+  });
+
+  // First read sees r2 running on page 1 ("partial" at 98) and completed on page 2 -> refreshes from 94 before returning!
+  const first = await adapter.read("t-race");
+  const msg1 = first.items!.find((i) => i.position === 98);
+  assert.equal(msg1?.text, "final", "must expose final output, never partial, once run is terminal");
+  assert.equal(msg1?.status, "completed");
+  assert.deepEqual(fake.readCalls.map((c) => c.afterPosition), [-1, 99, 94], "refreshes only from r2's start (94), not from -1");
+
+  // Subsequent incremental read starts past 100 and STILL returns "final" from cache (cursor never locked in "partial")
+  fake.readCalls.length = 0;
+  const second = await adapter.read("t-race");
+  assert.deepEqual(fake.readCalls.map((c) => c.afterPosition), [100]);
+  assert.equal(second.items!.find((i) => i.position === 98)?.text, "final");
+
+  // Also test the exact same mid-pagination race during an INCREMENTAL read (run 3 spanning 2 pages: 101..205)
+  const run3 = "run:t-race:ordinal:3";
+  hist.runs.push({ runId: run3, ordinal: 3, status: "running" });
+  hist.items.push(
+    { type: "user_message", runId: run3, messageId: "m-race-3", text: "prompt 3", textTruncated: false, nextTextOffset: null }, // pos 101
+    { type: "assistant_message", runId: run3, status: "running", text: "partial-3", textTruncated: false, nextTextOffset: null }, // pos 102 (page 1 of incremental)
+  );
+  for (let k = 0; k < 102; k++) {
+    hist.items.push({ type: "reasoning", runId: run3, status: "completed", text: `r3-${k}`, textTruncated: false, nextTextOffset: null });
+  }
+  let mutatedRun3 = false;
+  const origRaceCall = raceMcp.call.bind(raceMcp);
+  raceMcp.call = async (name: string, args: Record<string, unknown> = {}) => {
+    if (name === "t3_thread_read" && args.afterPosition === 200 && !mutatedRun3) {
+      mutatedRun3 = true;
+      hist.items[102] = { type: "assistant_message", runId: run3, status: "completed", text: "final-3", textTruncated: false, nextTextOffset: null };
+      hist.runs[2].status = "completed";
+    }
+    return origRaceCall(name, args);
+  };
+  fake.readCalls.length = 0;
+  const third = await adapter.read("t-race");
+  assert.equal(third.items!.find((i) => i.position === 102)?.text, "final-3", "incremental multi-page race refreshes r3 to final-3");
+  assert.deepEqual(fake.readCalls.map((c) => c.afterPosition), [100, 200, 100, 200]);
+  fake.readCalls.length = 0;
+  const fourth = await adapter.read("t-race");
+  assert.deepEqual(fake.readCalls.map((c) => c.afterPosition), [204]);
+  assert.equal(fourth.items!.find((i) => i.position === 102)?.text, "final-3");
+});

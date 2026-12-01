@@ -18,6 +18,7 @@ export interface FakeT3 {
   launch(args: { projectId: string; title: string; modelSelection?: ModelSelection }): Promise<{ threadId?: unknown; [k: string]: unknown }>;
   findThreads(args: { projectId: string; title: string }): Promise<ThreadListItem[]>;
   read(threadId: string): Promise<ThreadRead>;
+  readHead(threadId: string): Promise<ThreadRead>;
   projection(threadId: string): Promise<Projection>;
   queue(threadId: string): Promise<QueueList>;
   send(args: SendArgs): Promise<{ messageId: string; runId?: string; delivery?: string; status?: string }>;
@@ -78,7 +79,21 @@ export function fakeT3({ clientId = "fake" }: { clientId?: string } = {}): FakeT
     async read(threadId) {
       const t = th(threadId);
       const active = t.runs.find((r) => !TERMINAL.has(r.status) && r.status !== "queued");
-      return { thread: { threadId, activeRunId: active?.runId ?? null, ...(t.archived ? { archived: true } : {}) }, recentRuns: t.runs.map((r) => ({ runId: r.runId, ordinal: r.ordinal, status: r.status })), items: t.items.map((i) => ({ ...i })) };
+      return {
+        thread: { threadId, activeRunId: active?.runId ?? null, ...(t.archived ? { archived: true } : {}), itemCount: t.items.length },
+        recentRuns: t.runs.map((r) => ({ runId: r.runId, ordinal: r.ordinal, status: r.status })),
+        items: t.items.map((i, idx) => ({ position: idx, ...i })),
+      };
+    },
+    async readHead(threadId) {
+      const t = th(threadId);
+      const active = t.runs.find((r) => !TERMINAL.has(r.status) && r.status !== "queued");
+      const last = t.items.at(-1);
+      return {
+        thread: { threadId, activeRunId: active?.runId ?? null, ...(t.archived ? { archived: true } : {}), itemCount: t.items.length },
+        recentRuns: t.runs.map((r) => ({ runId: r.runId, ordinal: r.ordinal, status: r.status })),
+        items: last ? [{ position: t.items.length - 1, ...last }] : [],
+      };
     },
     async projection(threadId) {
       const t = th(threadId);

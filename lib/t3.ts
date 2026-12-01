@@ -8,7 +8,61 @@ import { allowlistedMcp } from "./allowlist.ts";
 import { threadProjection } from "./vendor/push.mjs";
 import { errText } from "./log.ts";
 import type { AllowlistPolicy, McpLike } from "./allowlist.ts";
-import type { ApprovalDecision, Log, ModelSelection, Projection, QueueList, T3Port, ThreadListItem, ThreadRead } from "./types.ts";
+import type { ApprovalDecision, Log, ModelSelection, Projection, QueueList, ReadItem, T3Port, ThreadListItem, ThreadRead } from "./types.ts";
+
+const TERMINAL_RUN_STATUS = new Set(["completed", "failed", "cancelled", "interrupted", "rolled_back"]);
+const HEAD_READ_MAX_CHARS = 200;
+
+interface ThreadReadCache {
+  threadId: string;
+  byPos: Map<number, ReadItem>;
+  safePosition: number;
+  maxPosition: number;
+  itemCount: number | null;
+}
+
+const hasValidPosition = (it: ReadItem): it is ReadItem & { position: number } =>
+  typeof it.position === "number" && Number.isInteger(it.position) && it.position >= 0;
+
+function computeSafePosition(head: ThreadRead, byPos: Map<number, ReadItem>, maxPosition: number): number {
+  const recentRuns = head.recentRuns ?? [];
+  const activeRunIds = new Set<string>();
+  const terminalRunIds = new Set<string>();
+  const knownRunIds = new Set<string>();
+  if (typeof head.thread?.activeRunId === "string" && head.thread.activeRunId) activeRunIds.add(head.thread.activeRunId);
+  for (const r of recentRuns) {
+    knownRunIds.add(r.runId);
+    if (TERMINAL_RUN_STATUS.has(r.status)) terminalRunIds.add(r.runId);
+    else activeRunIds.add(r.runId);
+  }
+  const hasActive = activeRunIds.size > 0;
+  let earliestMutable: number | null = null;
+  for (const [pos, it] of byPos) {
+    let mutable = false;
+    if (typeof it.runId === "string" && it.runId) {
+      if (activeRunIds.has(it.runId)) mutable = true;
+      else if (terminalRunIds.has(it.runId) || knownRunIds.size > 0) mutable = false;
+      else mutable = typeof it.status === "string" && it.status.length > 0 && !TERMINAL_RUN_STATUS.has(it.status);
+    } else {
+      mutable = hasActive || (knownRunIds.size === 0 && typeof it.status === "string" && it.status.length > 0 && !TERMINAL_RUN_STATUS.has(it.status));
+    }
+    if (mutable && (earliestMutable === null || pos < earliestMutable)) earliestMutable = pos;
+  }
+  return earliestMutable !== null ? Math.max(-1, earliestMutable - 1) : maxPosition;
+}
+
+function pruneReadCache(head: ThreadRead, byPos: Map<number, ReadItem>, safePosition: number): void {
+  const recentRuns = head.recentRuns ?? [];
+  if (!recentRuns.length) return;
+  const recentRunIds = new Set(recentRuns.map((r) => r.runId));
+  for (const [pos, it] of byPos) {
+    if (pos > safePosition) continue;
+    if (typeof it.runId === "string" && it.runId && !recentRunIds.has(it.runId)) byPos.delete(pos);
+  }
+}
+
+const sortedCachedItems = (byPos: Map<number, ReadItem>): ReadItem[] =>
+  [...byPos.entries()].sort((a, b) => a[0] - b[0]).map(([, it]) => it);
 
 // policy: { projectId, instanceId, boundThread } for the MCP allowlist (lib/allowlist.ts); required, so no adapter
 // exists without it. The raw client is not used anywhere else in here.
@@ -17,6 +71,7 @@ export function t3Adapter({ mcp: rawMcp, policy, log, projectionTokenPath, proje
   approval?: { respondApproval(args: { threadId: string; requestId: string; decision: ApprovalDecision; commandId: string }): Promise<{ sequence: number }> };
 }): T3Port {
   const mcp = allowlistedMcp(rawMcp, policy, log);
+  let readCache: ThreadReadCache | null = null;
   const call = async (name: string, args: Record<string, unknown>, label: string): Promise<any> => {
     const sid = mcp.sessionId;
     try {
@@ -61,19 +116,89 @@ export function t3Adapter({ mcp: rawMcp, policy, log, projectionTokenPath, proje
       } while (cursor !== null);
       return out;
     },
-    // Activity view, full text, all pages (reconcile needs complete user_message text of the batch's run).
+    // Incremental activity read (#113): keeps a bounded cache of recentRuns' items and a safe cursor past all
+    // terminal runs, so steady-state and in-flight steps only fetch new or mutable tail items instead of paging the
+    // full thread history. Falls back to a full read on restart, thread switch, or any pagination/count inconsistency.
     async read(threadId: string): Promise<ThreadRead> {
-      const items: NonNullable<ThreadRead["items"]> = [];
-      let head: ThreadRead | undefined, afterPosition = -1;
-      for (;;) {
-        const page: ThreadRead = await call("t3_thread_read", { threadId, view: "activity", limit: 100, runLimit: 50, maxCharsPerItem: 50_000, afterPosition }, "bridge-read");
-        head ??= page;
-        items.push(...(page.items ?? []));
-        if (!page.hasMore) return { ...head, items };
-        if (typeof page.nextPosition !== "number" || page.nextPosition <= afterPosition) throw new Error("t3_thread_read: pagination did not advance");
-        afterPosition = page.nextPosition;
+      const readPages = async (startAfter: number): Promise<{ head: ThreadRead; fetched: ReadItem[] }> => {
+        const fetched: ReadItem[] = [];
+        let head: ThreadRead | undefined;
+        let afterPosition = startAfter;
+        for (;;) {
+          const page: ThreadRead = await call("t3_thread_read", {
+            threadId, view: "activity", limit: 100, runLimit: 50, maxCharsPerItem: 50_000, afterPosition,
+          }, "bridge-read");
+          head = head
+            ? { ...head, ...page, thread: page.thread ?? head.thread, recentRuns: page.recentRuns ?? head.recentRuns }
+            : page;
+          fetched.push(...(page.items ?? []));
+          if (!page.hasMore) return { head, fetched };
+          if (typeof page.nextPosition !== "number" || page.nextPosition <= afterPosition) {
+            throw new Error("t3_thread_read: pagination did not advance");
+          }
+          afterPosition = page.nextPosition;
+        }
+      };
+      const readFull = async (): Promise<ThreadRead> => {
+        const { head, fetched } = await readPages(-1);
+        if (fetched.length > 0 && !fetched.every(hasValidPosition)) {
+          // Response omits per-item positions (e.g. minimal mock): return items as-is without incremental caching.
+          readCache = null;
+          return { ...head, items: fetched };
+        }
+        const byPos = new Map<number, ReadItem>();
+        let maxPosition = -1;
+        for (const it of fetched) {
+          const pos = (it as ReadItem & { position: number }).position;
+          byPos.set(pos, it);
+          if (pos > maxPosition) maxPosition = pos;
+        }
+        const itemCount = typeof head.thread?.itemCount === "number" && Number.isInteger(head.thread.itemCount) ? head.thread.itemCount : null;
+        const safePosition = computeSafePosition(head, byPos, maxPosition);
+        pruneReadCache(head, byPos, safePosition);
+        readCache = { threadId, byPos, safePosition, maxPosition, itemCount };
+        return { ...head, items: sortedCachedItems(byPos) };
+      };
+      const prev = readCache;
+      if (!prev || prev.threadId !== threadId) return readFull();
+      let head: ThreadRead, fetched: ReadItem[];
+      try {
+        ({ head, fetched } = await readPages(prev.safePosition));
+      } catch (e) {
+        if (e instanceof Error && e.message === "t3_thread_read: pagination did not advance") {
+          readCache = null;
+          return readFull();
+        }
+        throw e;
       }
+      const itemCount = typeof head.thread?.itemCount === "number" && Number.isInteger(head.thread.itemCount) ? head.thread.itemCount : null;
+      const inconsistent = (itemCount !== null && prev.itemCount !== null && itemCount < prev.itemCount)
+        || (itemCount !== null && prev.maxPosition >= itemCount)
+        || (fetched.length === 0 && itemCount !== null && prev.itemCount !== null && itemCount > prev.itemCount)
+        || fetched.some((it) => !hasValidPosition(it) || it.position <= prev.safePosition);
+      if (inconsistent) {
+        readCache = null;
+        return readFull();
+      }
+      const byPos = new Map<number, ReadItem>();
+      for (const [pos, it] of prev.byPos) {
+        if (pos <= prev.safePosition) byPos.set(pos, it);
+      }
+      let maxPosition = prev.safePosition;
+      for (const it of fetched) {
+        const pos = (it as ReadItem & { position: number }).position;
+        byPos.set(pos, it);
+        if (pos > maxPosition) maxPosition = pos;
+      }
+      if (fetched.length === 0) maxPosition = prev.maxPosition;
+      const safePosition = computeSafePosition(head, byPos, maxPosition);
+      pruneReadCache(head, byPos, safePosition);
+      readCache = { threadId, byPos, safePosition, maxPosition, itemCount };
+      return { ...head, items: sortedCachedItems(byPos) };
     },
+    // Cheap head-only check (#113): thread metadata + recentRuns without paging history or full item bodies.
+    readHead: (threadId: string): Promise<ThreadRead> =>
+      call("t3_thread_read", { threadId, view: "activity", limit: 1, runLimit: 50, maxCharsPerItem: HEAD_READ_MAX_CHARS }, "bridge-read"),
     projection: (threadId: string) => projection(log, threadId, { tokenPath: projectionTokenPath }),
     async queue(threadId: string): Promise<QueueList> {
       const items: QueueList["items"] = [];

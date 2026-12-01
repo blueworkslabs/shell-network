@@ -116,6 +116,8 @@ export type SendResult =
 export type RunStatus = "preparing" | "queued" | "starting" | "running" | "waiting" | "completed" | "failed" | "cancelled" | "interrupted" | "rolled_back" | (string & {});
 
 export interface ReadItem {
+  position?: number;
+  itemId?: string;
   type: string;
   runId?: string;
   status?: string;
@@ -131,11 +133,12 @@ export interface ReadRun {
   status: RunStatus;
 }
 export interface ThreadRead {
-  thread?: { activeRunId?: string | null; [k: string]: unknown };
+  thread?: { activeRunId?: string | null; archived?: boolean; itemCount?: number; runCount?: number; [k: string]: unknown };
   recentRuns?: ReadRun[];
   items?: ReadItem[];
   hasMore?: boolean;
-  nextPosition?: number;
+  nextPosition?: number | null;
+  earlierPosition?: number | null;
   [k: string]: unknown;
 }
 export interface ProjectionRun {
@@ -292,6 +295,8 @@ export interface T3Port {
   launch(args: { projectId: string; title: string; modelSelection: ModelSelection }): Promise<{ threadId?: unknown } | null | undefined>;
   findThreads(args: { projectId: string; title: string }): Promise<ThreadListItem[]>;
   read(threadId: string): Promise<ThreadRead>;
+  // Head-only activity read (limit 1, small maxCharsPerItem): enough for thread.activeRunId, archived, and recentRuns (#113).
+  readHead?(threadId: string): Promise<ThreadRead>;
   projection(threadId: string): Promise<Projection>;
   queue(threadId: string): Promise<QueueList>;
   send(args: { threadId: string; message: string; mode: "queue"; clientRequestId: string }): Promise<{ messageId?: string; runId?: string; delivery?: string }>;

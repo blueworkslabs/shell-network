@@ -411,11 +411,22 @@ a timing SLA. No bridge code change was required.
   staged directories that no unsettled entry names and that are older than an hour. Without `DISCORD_TOOL_WORKSPACE`
   `files` is refused.
 
-## Log volume
+## Log volume and thread reads
 
 The bridge polls its thread every step, and its queue while a batch is open. Those reads (`bridge-read`,
 `bridge-queue`) are logged only when they fail (`call.error`) or are slow (`call.end` at or over 2 seconds, with its
 duration); a fast, successful poll writes nothing (#62, #84). Every other MCP call is logged as before.
+
+To avoid re-reading long thread histories on every step (#113):
+- Idle conversations (no open non-escalated batch, stop, reset, unposted reply, or pending relay candidate), `/status`,
+  `/stop`'s initial active-run lookup, and archive-error checks use a head-only read (`limit: 1`, `runLimit: 50`,
+  `maxCharsPerItem: 200`) for `thread.activeRunId`, `thread.archived`, and `recentRuns`.
+- Full activity reads (`t3.read()` in `lib/t3.ts`) are incremental: after an initial full read per thread, `t3Adapter`
+  tracks a safe cursor past all terminal runs and merges only newer/mutable tail items into a bounded cache of
+  `recentRuns`' items, falling back to a full read on restart, thread switch, or any pagination/count inconsistency.
+- A conversation whose only open work is an `escalated` batch (`await-resolution`, with alerts/outbox drained and no
+  active run or pending request) reports `idle` to the step loop so the bridge stays on the idle tick (`10 × tickMs`)
+  until a person resolves it.
 
 ## Code layout
 

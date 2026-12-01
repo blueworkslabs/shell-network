@@ -37,7 +37,7 @@ import { MAX_INTERACTION_CONTENT } from "./discord.ts";
 import type { ApprovalConfirmResult, ApprovalInspectResult } from "./commands.ts";
 import type { SilentFeedback } from "./bots.ts";
 import type { BatchLimit, Buffer } from "./buffer.ts";
-import type { ApprovalDecision, ApprovalRequestKind, BatchRow, BlockingRequestKind, DiscordMessage, DiscordPort, InboundRow, Log, ModelSelection, OutboxRow, Projection, QueueList, T3Port, ThreadRead, Verdict } from "./types.ts";
+import type { ApprovalDecision, ApprovalRequestKind, BatchRow, BlockingRequestKind, DiscordMessage, DiscordPort, InboundRow, Log, ModelSelection, OutboxRow, Projection, QueueList, ReadRun, T3Port, ThreadRead, Verdict } from "./types.ts";
 
 // wake: not accepted, but the message left work for the step loop (an exchange-cap notice to post).
 export interface AcceptResult { accepted: boolean; inserted?: boolean; reason?: string; wake?: boolean }
@@ -403,6 +403,7 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
   const stopState = (): Stop | null => { const v = buffer.kvGet(K("stop")); return v ? (JSON.parse(v) as Stop) : null; };
   const saveStop = (s: Stop) => buffer.kvSet(K("stop"), JSON.stringify(s));
   const lastStopState = (): LastStop | null => { const v = buffer.kvGet(K("lastStop")); return v ? (JSON.parse(v) as LastStop) : null; };
+  const readHead = (threadId: string): Promise<ThreadRead> => (t3.readHead ? t3.readHead(threadId) : t3.read(threadId));
   const activeRunId = (read: ThreadRead): string | null =>
     (typeof read.thread?.activeRunId === "string" && read.thread.activeRunId)
     || (read.recentRuns ?? []).findLast((r) => !TERMINAL.has(r.status) && r.status !== "queued")?.runId
@@ -418,7 +419,7 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
     }
     const threadId = buffer.kvGet(K("threadId"));
     if (!threadId) return { accepted: false, reason: "not started" };
-    const read = await t3.read(threadId);
+    const read = await readHead(threadId);
     const runId = activeRunId(read);
     const after = stopState();
     if (after?.id === cmd.id) return { accepted: true, inserted: false };
@@ -727,7 +728,7 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
   async function status(): Promise<string> {
     const threadId = buffer.kvGet(K("threadId")), title = buffer.kvGet(K("threadTitle"));
     let state = "not started";
-    if (threadId) state = await t3.read(threadId).then((r) => (isBusy(r) ? "busy" : "idle"), () => "unknown (t3 not reachable)");
+    if (threadId) state = await readHead(threadId).then((r) => (isBusy(r) ? "busy" : "idle"), () => "unknown (t3 not reachable)");
     const open = buffer.openBatches(conversationKey)[0], rs = resetState(), st = stopState(), lastStop = lastStopState(), n = buffer.exchangeCount(channelId);
     const queuedOutbox = buffer.outboxPendingCount(conversationKey);
     const runtimeParts = [
@@ -877,7 +878,7 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
         // t3 refuses a second archive of the same thread: after a crash between the call and the transaction below the
         // error is fine if the thread itself reads as archived (its error text is not relied on). Otherwise, or if the
         // read fails, the error stands: the binding stays and the next step retries.
-        const archived = await t3.read(rs.oldThread!).then((r) => r.thread?.archived === true, () => false);
+        const archived = await readHead(rs.oldThread!).then((r) => r.thread?.archived === true, () => false);
         if (!archived) { saveReset({ ...rs, lastError: "archiving the old session failed" }); throw e; }
         log.emit("bridge.archive_already", { bot: name, threadId: rs.oldThread });
       }
@@ -1986,10 +1987,14 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
   // first saw the thread are history and are not posted (baseline per thread, stored).
   const TERMINAL = new Set(["completed", "failed", "cancelled", "interrupted", "rolled_back"]);
   const relayNoted = new Set<string>();
+  const relaySkipped = new Set<string>();
+  const rememberRelaySkipped = (runId: string) => {
+    if (relaySkipped.size >= 500) relaySkipped.delete(relaySkipped.values().next().value!);
+    relaySkipped.add(runId);
+  };
   const batchRunId = (b: BatchRow, read: ThreadRead): string | undefined => b.t3_run_id ?? (read.items ?? []).find((i) => i.type === "user_message" &&
     (b.t3_message_id ? i.messageId === b.t3_message_id : messageIdMatchesRequest(i.messageId, b.client_request_id)))?.runId;
-  function relayCandidates(threadId: string, read: ThreadRead): { runId: string; ordinal: number; origin: string }[] {
-    const runs = [...(read.recentRuns ?? [])].sort((a, b) => a.ordinal - b.ordinal);
+  function ensureRelayBaseline(threadId: string, runs: ReadRun[]): number {
     const fromKey = K(`relayFrom:${threadId}`);
     let from = buffer.kvGet(fromKey);
     if (from === null) {
@@ -1998,6 +2003,25 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
       buffer.kvSet(fromKey, from);
       log.emit("bridge.relay_baseline", { bot: name, after: Number(from) });
     }
+    return Number(from);
+  }
+  // Cheap pre-check from head-only recentRuns (#113): true only if a completed non-batch run could need relaying.
+  function mayHaveRelayCandidate(threadId: string, read: ThreadRead): boolean {
+    const runs = [...(read.recentRuns ?? [])].sort((a, b) => a.ordinal - b.ordinal);
+    const from = ensureRelayBaseline(threadId, runs);
+    const batchRuns = new Set(buffer.batchRunIds(conversationKey));
+    for (const r of runs) {
+      if (r.ordinal <= from) continue;
+      if (!TERMINAL.has(r.status)) break;
+      if (r.status !== "completed" || batchRuns.has(r.runId) || relaySkipped.has(r.runId)) continue;
+      if (buffer.relayOf(conversationKey, r.runId)?.posted_at != null) continue;
+      return true;
+    }
+    return false;
+  }
+  function relayCandidates(threadId: string, read: ThreadRead): { runId: string; ordinal: number; origin: string }[] {
+    const runs = [...(read.recentRuns ?? [])].sort((a, b) => a.ordinal - b.ordinal);
+    const from = ensureRelayBaseline(threadId, runs);
     const ordinals = new Map(runs.map((r) => [r.runId, r.ordinal]));
     // a batch still on its way (sent, held, escalated, ...) whose run is unknown or earlier holds every later relay
     let holdAt = Infinity;
@@ -2010,12 +2034,12 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
     const ourSend = `:thread-send:bridge-${conversationKey}-`;
     const out: { runId: string; ordinal: number; origin: string }[] = [];
     for (const r of runs) {
-      if (r.ordinal <= Number(from) || r.ordinal >= holdAt) continue;
+      if (r.ordinal <= from || r.ordinal >= holdAt) continue;
       if (!TERMINAL.has(r.status)) break; // later runs wait for this one
       if (buffer.relayOf(conversationKey, r.runId)?.posted_at != null) continue;
       if (r.status !== "completed" || batchRuns.has(r.runId)) continue;
       const input = (read.items ?? []).find((i) => i.runId === r.runId && (i.type === "user_message" || i.type === "notification"));
-      if (input?.type === "user_message" && typeof input.messageId === "string" && input.messageId.includes(ourSend)) continue;
+      if (input?.type === "user_message" && typeof input.messageId === "string" && input.messageId.includes(ourSend)) { rememberRelaySkipped(r.runId); continue; }
       if (!input) {
         if (!relayNoted.has(r.runId)) { relayNoted.add(r.runId); log.emit("bridge.relay_no_input", { bot: name, ordinal: r.ordinal }); }
         continue;
@@ -2180,11 +2204,11 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
       log.emit("bridge.thread_closed", { bot: name, discordThreadId: channelId, threadId: null });
       return { phase: "idle" };
     }
-    let read = await t3.read(bound);
+    const open = buffer.openBatches(conversationKey);
+    let read = stopState() || open.length ? await t3.read(bound) : await readHead(bound);
     const stop = await stopStep(bound, read);
     if (stop.read) read = stop.read;
     if (stop.done) return { phase: "closing" };
-    const open = buffer.openBatches(conversationKey);
     if (open.length) {
       const b = open[0];
       let projection: Projection | null = null, queue: QueueList | null = null;
@@ -2241,7 +2265,7 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
     try {
       await t3.archive(bound);
     } catch (e) {
-      const archived = await t3.read(bound).then((r) => r.thread?.archived === true, () => false);
+      const archived = await readHead(bound).then((r) => r.thread?.archived === true, () => false);
       if (!archived) throw e;
       log.emit("bridge.archive_already", { bot: name, threadId: bound });
     }
@@ -2278,7 +2302,27 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
       try { await backfill(); } catch (e) { log.emit("bridge.backfill_error", { bot: name, error: errText(e) }); }
     }
     const threadId = await ensureThread();
-    let read = await t3.read(threadId);
+    const initialOpen = buffer.openBatches(conversationKey);
+    const escalatedOnly = initialOpen.length > 0 && initialOpen[0].status === "escalated";
+    const needItems = Boolean(
+      stopState()
+      || resetState()
+      || buffer.unpostedDelivered(conversationKey).length
+      || (initialOpen.length > 0 && !escalatedOnly),
+    );
+    let read: ThreadRead;
+    let shouldQueuePending = needItems;
+    if (needItems) {
+      read = await t3.read(threadId);
+    } else {
+      const head = await readHead(threadId);
+      if (mayHaveRelayCandidate(threadId, head)) {
+        read = await t3.read(threadId);
+        shouldQueuePending = true;
+      } else {
+        read = head;
+      }
+    }
     const stop = await stopStep(threadId, read);
     if (stop.read) read = stop.read;
     if (stop.done) {
@@ -2286,8 +2330,10 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
       await drain();
       return stop.done;
     }
-    queuePending(threadId, read);
-    await drain();
+    if (shouldQueuePending) {
+      queuePending(threadId, read);
+      await drain();
+    }
     const reset = await resetStep(threadId, read);
     if (reset.done) return reset.done;
     exportArchived(); // in the background: never holds up the fresh session
@@ -2295,6 +2341,23 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
     const open = buffer.openBatches(conversationKey);
     if (open.length) {
       const b = open[0];
+      if (b.status === "escalated") {
+        const v = reconcileBatch(b, { read });
+        if (lastVerdict.get(b.id) !== `${v.state}/${v.action}`) { lastVerdict.set(b.id, `${v.state}/${v.action}`); log.emit("bridge.reconcile", { bot: name, ...v }); }
+        const busy = isBusy(read);
+        let prActive = false;
+        if (busy || pendingReqState().active !== null) {
+          let projection: Projection | null = null;
+          try { projection = await t3.projection(threadId); } catch (e) { log.emit("bridge.projection_unavailable", { bot: name, error: errText(e) }); }
+          const pr = reconcilePendingRequest({ projection, read, targetRunId: null, batch: null });
+          prActive = pr.active;
+          if (pr.queued) await drain();
+        }
+        // Waiting on a human resolution, not t3 progress: report idle once alerts/outbox are drained and nothing is
+        // actively running, so the step loop stays on the idle cadence instead of polling every 3 s (#113).
+        const waitingOnHumanOnly = gateOpen() && !busy && !prActive && !buffer.outboxHead(conversationKey) && !buffer.unpostedDelivered(conversationKey).length && !resetState() && !stopState();
+        return { phase: waitingOnHumanOnly ? "idle" : "open", ...v };
+      }
       let projection: Projection | null = null, queue: QueueList | null = null;
       try { projection = await t3.projection(threadId); } catch (e) { log.emit("bridge.projection_unavailable", { bot: name, error: errText(e) }); }
       try { queue = await t3.queue(threadId); } catch (e) { log.emit("bridge.queue_unavailable", { bot: name, error: errText(e) }); }

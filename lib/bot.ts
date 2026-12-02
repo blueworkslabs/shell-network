@@ -2138,12 +2138,13 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
     const willFire = Boolean(found && (!active || active.runId !== found.runId || active.lastActivityMs !== found.lastActivityMs));
     if (willFire && found) {
       const codex = isCodexProvider(projection, found.runId, modelSelection);
+      const nativeThreadId = codex ? extractNativeThreadId(projection, found.runId) : null;
       let info: CodexRetryInfo | null = null;
-      if (codex && codexLogPath) {
+      if (codex && codexLogPath && nativeThreadId) {
         try {
           info = lookupCodexRetry({
             logPath: codexLogPath,
-            nativeThreadId: extractNativeThreadId(projection, found.runId),
+            nativeThreadId,
             windowStartMs: found.lastActivityMs,
             windowEndMs: now(),
           });
@@ -2153,7 +2154,7 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
       }
       newReason = info?.reason ?? null;
       newRetryAtMs = info?.retryAtMs ?? null;
-      newAlertText = silentTurnAlertText(found, name, { reason: newReason, retryAtMs: newRetryAtMs });
+      newAlertText = silentTurnAlertText(found, name, { reason: newReason, retryAtMs: newRetryAtMs, codexChecked: codex });
     }
 
     buffer.atomically(() => {

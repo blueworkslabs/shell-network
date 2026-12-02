@@ -212,15 +212,64 @@ export interface SilentTurnFinding {
 const KNOWN_REASON_PATTERNS: readonly [RegExp, string][] = [
   [/\bat\s+capacity\b|\boverloaded\b|\bcapacity\b/i, "model at capacity"],
   [/\brate[\s_-]?limit|\btoo\s+many\s+requests\b|\b429\b/i, "rate limited"],
-  [/\bquota\b|\busage\s+limit\b|\bbilling\b/i, "usage limit reached"],
-  [/\btimed?\s*out\b|\bdeadline\b/i, "provider timed out"],
-  [/\bstream\s+disconnected\b|\bconnection\s+reset\b|\beconnreset\b|\bnetwork\b|\bsocket\b|\bdisconnected\b|\btransport\b/i, "stream disconnected"],
-  [/\bservice\s+unavailable\b|\bbad\s+gateway\b|\binternal\s+server\s+error\b|\bserver\s+error\b|\bunavailable\b|\b50[0234]\b/i, "provider server error"],
+  [/\bquota\b|\busage[\s_-]?limit\b|\bbilling\b/i, "usage limit reached"],
+  [/\btimed?[\s_-]*out\b|\bdeadline\b/i, "provider timed out"],
+  [/\bstream[\s_-]+disconnected\b|\bconnection[\s_-]+reset\b|\beconnreset\b|\bnetwork\b|\bsocket\b|\bdisconnected\b|\btransport\b/i, "stream disconnected"],
+  [/\bservice[\s_-]+unavailable\b|\bbad[\s_-]+gateway\b|\binternal[\s_-]+server[\s_-]+error\b|\bserver[\s_-]+error\b|\bunavailable\b|\b50[0234]\b/i, "provider server error"],
+  [/\bcontext[\s_-]+length\b|\bcontext[\s_-]+window\b|\btoken[\s_-]+limit\b/i, "context limit reached"],
+  [/\bauth(?:entication|orization)?\b|\bunauthorized\b|\bforbidden\b|\b40[13]\b/i, "provider auth error"],
 ];
-const SAFE_REASON_WORD = /^[a-z][a-z0-9_-]{1,28}$/i;
-const UNSAFE_ID_LIKE = /^req[_-]|^id[_-]|[0-9a-f]{8,}|\d{4,}/i;
+// Fixed allowlist of public labels for normalized failure.class / failure.code values. Unknown values are never echoed.
+const KNOWN_FAILURE_LABELS: Record<string, string> = {
+  capacity: "model at capacity",
+  model_at_capacity: "model at capacity",
+  overloaded: "model at capacity",
+  overloaded_error: "model at capacity",
+  server_overloaded: "model at capacity",
+  rate_limit: "rate limited",
+  rate_limited: "rate limited",
+  rate_limit_exceeded: "rate limited",
+  too_many_requests: "rate limited",
+  throttled: "rate limited",
+  quota: "usage limit reached",
+  quota_exceeded: "usage limit reached",
+  insufficient_quota: "usage limit reached",
+  usage_limit: "usage limit reached",
+  billing: "usage limit reached",
+  timeout: "provider timed out",
+  timed_out: "provider timed out",
+  request_timeout: "provider timed out",
+  gateway_timeout: "provider timed out",
+  deadline_exceeded: "provider timed out",
+  network: "stream disconnected",
+  network_error: "stream disconnected",
+  transport: "stream disconnected",
+  transport_error: "stream disconnected",
+  stream_disconnected: "stream disconnected",
+  connection_reset: "stream disconnected",
+  connection_error: "stream disconnected",
+  disconnected: "stream disconnected",
+  econnreset: "stream disconnected",
+  etimedout: "stream disconnected",
+  server_error: "provider server error",
+  internal_error: "provider server error",
+  internal_server_error: "provider server error",
+  service_unavailable: "provider server error",
+  bad_gateway: "provider server error",
+  upstream_error: "provider server error",
+  transient: "provider server error",
+  transient_error: "provider server error",
+  unavailable: "provider server error",
+  provider_error: "provider server error",
+  context_length_exceeded: "context limit reached",
+  context_window_exceeded: "context limit reached",
+  auth_error: "provider auth error",
+  authentication_error: "provider auth error",
+  unauthorized: "provider auth error",
+  forbidden: "provider auth error",
+};
 
-// Map a provider failure object to a short, safe reason without ever echoing raw provider text or request ids (#115).
+// Map a provider failure object to a fixed public label without ever echoing raw provider text, request ids, or unknown codes (#115).
 export function mapProviderReason(failure: ProviderFailureInfo | null | undefined): string | null {
   if (!failure || typeof failure !== "object") return null;
   const msg = typeof failure.message === "string" ? failure.message : "";
@@ -231,11 +280,10 @@ export function mapProviderReason(failure: ProviderFailureInfo | null | undefine
     if (typeof raw !== "string") continue;
     const trimmed = raw.trim();
     if (!trimmed) continue;
+    const norm = trimmed.toLowerCase().replace(/[\s-]+/g, "_");
+    if (Object.hasOwn(KNOWN_FAILURE_LABELS, norm)) return KNOWN_FAILURE_LABELS[norm];
     for (const [re, label] of KNOWN_REASON_PATTERNS) {
       if (re.test(trimmed)) return label;
-    }
-    if (SAFE_REASON_WORD.test(trimmed) && !UNSAFE_ID_LIKE.test(trimmed)) {
-      return trimmed.toLowerCase().replace(/[_-]+/g, " ");
     }
   }
   return null;
@@ -356,7 +404,7 @@ export function findSilentTurn(
 export function silentTurnAlertText(
   finding: Pick<SilentTurnFinding, "silentMs">,
   label: string,
-  { reason = null, retryAtMs = null }: { reason?: string | null; retryAtMs?: number | null } = {},
+  { reason = null, retryAtMs = null, codexChecked = false }: { reason?: string | null; retryAtMs?: number | null; codexChecked?: boolean } = {},
 ): string {
   const mins = Math.max(1, Math.round(finding.silentMs / 60_000));
   const retryTime = typeof retryAtMs === "number" && Number.isFinite(retryAtMs)
@@ -365,7 +413,9 @@ export function silentTurnAlertText(
   if (reason && retryTime) return `⚠️ ${label} has been silent for ${mins} min: ${reason}, retrying at ${retryTime}.`;
   if (reason) return `⚠️ ${label} has been silent for ${mins} min: ${reason} (retrying).`;
   if (retryTime) return `⚠️ ${label} has been silent for ${mins} min: retrying at ${retryTime}.`;
-  return `⚠️ ${label} has been silent for ${mins} min with nothing running.`;
+  return codexChecked
+    ? `⚠️ ${label} has been silent for ${mins} min with nothing running (no reason logged).`
+    : `⚠️ ${label} has been silent for ${mins} min with nothing running.`;
 }
 
 export function silentTurnClearText(runStatus: string | null | undefined, label: string): string {

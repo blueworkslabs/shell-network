@@ -102,14 +102,17 @@ const assertNoLeaks = (text: string) => {
   assert.ok(!/[0-9a-f]{8}-[0-9a-f-]{27}/i.test(text), `leaked uuid in: ${text}`);
 };
 
-test("REASON MAPPING (#115): maps known provider messages and never leaks request ids or raw provider text", () => {
+test("REASON MAPPING (#115): maps only fixed public labels and never leaks request ids, raw provider text, or unknown codes", () => {
   assert.equal(mapProviderReason({ message: "Selected model is at capacity. Please try a different model. request_id=req_abc123456789" }), "model at capacity");
   assert.equal(mapProviderReason({ message: "HTTP 429 Too Many Requests (req_999999999)" }), "rate limited");
   assert.equal(mapProviderReason({ message: "stream disconnected before completion; include request_id=req_deadbeef" }), "stream disconnected");
   assert.equal(mapProviderReason({ message: "503 Service Unavailable" }), "provider server error");
   assert.equal(mapProviderReason({ message: "Request timed out after 60s" }), "provider timed out");
   assert.equal(mapProviderReason({ message: "Opaque error with req_12345678", class: "rate_limit" }), "rate limited");
-  assert.equal(mapProviderReason({ message: "Opaque error with req_12345678", class: "upstream_busy" }), "upstream busy");
+  assert.equal(mapProviderReason({ message: "Opaque error", code: "transient_error" }), "provider server error");
+  assert.equal(mapProviderReason({ message: "Opaque error", class: "private-project" }), null);
+  assert.equal(mapProviderReason({ message: "Opaque error", code: "private-project" }), null);
+  assert.equal(mapProviderReason({ message: "Opaque error", class: "upstream_busy", code: "custom_internal_flag" }), null);
   assert.equal(mapProviderReason({ message: "Opaque error with req_12345678", class: "req_12345678", code: "019a2b3c4d5e6f70" }), null);
   assert.equal(mapProviderReason({ message: "Unmapped text containing secret-id-987654321" }), null);
 });
@@ -170,19 +173,20 @@ test("PROVIDER RETRY (#115): posts once per episode with mapped reason and no ra
   assert.equal(clearPosts[0].message_reference?.message_id, retryPosts[0].id, "follow-up replies to the retry alert");
   assertNoLeaks(clearPosts[0].content);
 
-  // 4. Second episode after recovery posts once, then run failure clears as a reply
+  // 4. Second episode with unknown provider code/class omits the unknown reason completely
   w.tick(30_000);
   th.turnItems.push({
     id: "err-3", type: "error", title: "Provider retry", runId: run.runId,
     createdAt: new Date(w.now()).toISOString(),
     updatedAt: new Date(w.now()).toISOString(),
-    failure: { message: "stream disconnected before completion (request_id=req_abc999)" },
+    failure: { class: "private-project", code: "private-project", message: "Opaque failure (request_id=req_abc999)" },
     retry: { attempt: 1, maxAttempts: 3 },
   });
   await w.step();
   const retry2 = w.discord.botPosts().filter((m) => m.content.startsWith("⚠️ Codex: the provider is retrying"));
   assert.equal(retry2.length, 2);
-  assert.equal(retry2[1].content, "⚠️ Codex: the provider is retrying (stream disconnected, attempt 1 of 3).");
+  assert.equal(retry2[1].content, "⚠️ Codex: the provider is retrying (attempt 1 of 3).");
+  assert.ok(!retry2[1].content.includes("private"), "unknown provider code never reaches Discord");
   assertNoLeaks(retry2[1].content);
 
   w.t3.fail(tid, run.runId);
@@ -320,26 +324,37 @@ test("CODEX LOG LOOKUP (#115): silence alert includes mapped reason + retry time
   await w.step();
   assert.equal(lookupCalls, 1, "Codex log is never polled continuously");
 
-  // 2. Ambiguous time window (no native thread_id, 2 distinct thread_ids in window) -> fails closed (no reason)
-  const wAmbig = world({ codexLogPath: dbPath });
-  await wAmbig.bot.accept(wAmbig.discord.userSays("ambiguous case"));
-  await wAmbig.step();
-  wAmbig.lastRun().startedAt = new Date(t0).toISOString();
-  wAmbig.tick(5 * MIN);
-  await wAmbig.step();
-  const aAmbig = wAmbig.discord.botPosts().find((m) => m.content.startsWith("⚠️ Codex has been silent"))!;
-  assert.equal(aAmbig.content, "⚠️ Codex has been silent for 5 min with nothing running.");
+  // 2. No native thread_id (even when only 1 thread logged in the window!) -> fails closed with "(no reason logged)"
+  const singleDbPath = createCodexLogDb([{ ts: logTsSec, threadId: otherTid, body: logBody }]);
+  assert.equal(
+    lookupCodexRetry({ logPath: singleDbPath, nativeThreadId: null, windowStartMs: t0, windowEndMs: t0 + 5 * MIN }),
+    null,
+    "direct lookup refuses to attribute without a native thread_id",
+  );
+  let unattributedLookupCalls = 0;
+  const wNoTid = world({
+    codexLogPath: singleDbPath,
+    lookupCodexRetry: (args) => { unattributedLookupCalls++; return lookupCodexRetry(args); },
+  });
+  await wNoTid.bot.accept(wNoTid.discord.userSays("unattributed case"));
+  await wNoTid.step();
+  wNoTid.lastRun().startedAt = new Date(t0).toISOString();
+  wNoTid.tick(5 * MIN);
+  await wNoTid.step();
+  const aNoTid = wNoTid.discord.botPosts().find((m) => m.content.startsWith("⚠️ Codex has been silent"))!;
+  assert.equal(aNoTid.content, "⚠️ Codex has been silent for 5 min with nothing running (no reason logged).");
+  assert.equal(unattributedLookupCalls, 0, "does not query shared log when native thread attribution is unavailable");
 
-  // 3. Unambiguous time window (no native thread_id, 1 single thread_id in window) -> matches cleanly
-  const singleDbPath = createCodexLogDb([{ ts: logTsSec, threadId: nativeTid, body: logBody }]);
-  const wSingle = world({ codexLogPath: singleDbPath });
-  await wSingle.bot.accept(wSingle.discord.userSays("single-thread window"));
-  await wSingle.step();
-  wSingle.lastRun().startedAt = new Date(t0).toISOString();
-  wSingle.tick(5 * MIN);
-  await wSingle.step();
-  const aSingle = wSingle.discord.botPosts().find((m) => m.content.startsWith("⚠️ Codex has been silent"))!;
-  assert.equal(aSingle.content, "⚠️ Codex has been silent for 5 min: model at capacity, retrying at 07:05 UTC.");
+  // 3. Different native thread_id -> does NOT misattribute another thread's warning
+  const wOther = world({ codexLogPath: singleDbPath });
+  await wOther.bot.accept(wOther.discord.userSays("different thread case"));
+  await wOther.step();
+  wOther.lastRun().startedAt = new Date(t0).toISOString();
+  wOther.lastRun().providerThreadId = nativeTid;
+  wOther.tick(5 * MIN);
+  await wOther.step();
+  const aOther = wOther.discord.botPosts().find((m) => m.content.startsWith("⚠️ Codex has been silent"))!;
+  assert.equal(aOther.content, "⚠️ Codex has been silent for 5 min with nothing running (no reason logged).");
 
   // 4. Missing file, corrupt file, and symlink all fail closed without blocking or throwing
   const badDir = tempDir("codex-bad-");
@@ -354,10 +369,11 @@ test("CODEX LOG LOOKUP (#115): silence alert includes mapped reason + retry time
   await wMissing.bot.accept(wMissing.discord.userSays("missing log"));
   await wMissing.step();
   wMissing.lastRun().startedAt = new Date(t0).toISOString();
+  wMissing.lastRun().providerThreadId = nativeTid;
   wMissing.tick(5 * MIN);
   await wMissing.step();
   const aMissing = wMissing.discord.botPosts().find((m) => m.content.startsWith("⚠️ Codex has been silent"))!;
-  assert.equal(aMissing.content, "⚠️ Codex has been silent for 5 min with nothing running.");
+  assert.equal(aMissing.content, "⚠️ Codex has been silent for 5 min with nothing running (no reason logged).");
 });
 
 test("CRASH RECOVERY (#115): unsent queued provider-retry and silent-turn alerts are withdrawn after restart if resolved while down", async () => {

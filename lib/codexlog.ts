@@ -6,8 +6,8 @@
 //   - Strictly read-only, non-symlink file check, short busy timeout, never throws or blocks the alert.
 //   - Never returns raw provider log text or IDs: maps known errors via mapProviderReason() and parses only the
 //     retry delay into an absolute retry timestamp.
-//   - Matches by native Codex thread_id when projection exposes it; otherwise falls back to the silent time window
-//     ONLY if unambiguous (all retry warnings in the window belong to one thread_id), failing closed on ambiguity.
+//   - Requires a positive native Codex thread_id match from the projection; never guesses from an unattributed
+//     time window in the shared host log, failing closed whenever thread attribution is unavailable.
 import { lstatSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { mapProviderReason } from "./stuck.ts";
@@ -101,7 +101,7 @@ export function parseCodexRetryBody(body: string | null | undefined, tsSec: numb
 }
 
 export function lookupCodexRetry({ logPath, nativeThreadId, windowStartMs, windowEndMs }: LookupCodexRetryArgs): CodexRetryInfo | null {
-  if (!logPath || !Number.isFinite(windowStartMs) || !Number.isFinite(windowEndMs)) return null;
+  if (!logPath || !nativeThreadId || !NATIVE_THREAD_ID.test(nativeThreadId) || !Number.isFinite(windowStartMs) || !Number.isFinite(windowEndMs)) return null;
   let db: DatabaseSync | null = null;
   try {
     const st = lstatSync(logPath);
@@ -109,23 +109,11 @@ export function lookupCodexRetry({ logPath, nativeThreadId, windowStartMs, windo
     db = new DatabaseSync(logPath, { readOnly: true, timeout: 250 });
     const fromSec = Math.floor((windowStartMs - 15_000) / 1000);
     const toSec = Math.ceil((windowEndMs + 5_000) / 1000);
-    if (nativeThreadId) {
-      const row = db.prepare(
-        "SELECT ts, feedback_log_body FROM logs WHERE target = 'codex_core::responses_retry' AND level = 'WARN' AND thread_id = ? AND ts >= ? AND ts <= ? ORDER BY ts DESC, ts_nanos DESC, id DESC LIMIT 1",
-      ).get(nativeThreadId, fromSec, toSec) as { ts?: unknown; feedback_log_body?: unknown } | undefined;
-      if (!row || typeof row.ts !== "number") return null;
-      return parseCodexRetryBody(typeof row.feedback_log_body === "string" ? row.feedback_log_body : null, row.ts);
-    }
-    const rows = db.prepare(
-      "SELECT ts, thread_id, feedback_log_body FROM logs WHERE target = 'codex_core::responses_retry' AND level = 'WARN' AND ts >= ? AND ts <= ? ORDER BY ts DESC, ts_nanos DESC, id DESC LIMIT 10",
-    ).all(fromSec, toSec) as { ts?: unknown; thread_id?: unknown; feedback_log_body?: unknown }[];
-    if (!rows.length) return null;
-    // Fail closed if multiple distinct Codex threads logged retries in the same window without a native thread_id match.
-    const distinctThreads = new Set(rows.map((r) => (typeof r.thread_id === "string" && r.thread_id ? r.thread_id : "")));
-    if (distinctThreads.size !== 1) return null;
-    const newest = rows[0];
-    if (typeof newest.ts !== "number") return null;
-    return parseCodexRetryBody(typeof newest.feedback_log_body === "string" ? newest.feedback_log_body : null, newest.ts);
+    const row = db.prepare(
+      "SELECT ts, feedback_log_body FROM logs WHERE target = 'codex_core::responses_retry' AND level = 'WARN' AND thread_id = ? AND ts >= ? AND ts <= ? ORDER BY ts DESC, ts_nanos DESC, id DESC LIMIT 1",
+    ).get(nativeThreadId, fromSec, toSec) as { ts?: unknown; feedback_log_body?: unknown } | undefined;
+    if (!row || typeof row.ts !== "number") return null;
+    return parseCodexRetryBody(typeof row.feedback_log_body === "string" ? row.feedback_log_body : null, row.ts);
   } catch {
     return null;
   } finally {

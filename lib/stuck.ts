@@ -392,6 +392,7 @@ export function findSilentTurn(
     if (ts !== null && (maxItemMs === null || ts > maxItemMs)) maxItemMs = ts;
   }
   const lastActivityMs = maxItemMs
+    ?? parseIsoMs(run.workStartedAt)
     ?? parseIsoMs(run.startedAt)
     ?? parseIsoMs(run.requestedAt)
     ?? (typeof fallbackStartMs === "number" && Number.isFinite(fallbackStartMs) ? fallbackStartMs : null);

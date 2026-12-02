@@ -355,8 +355,11 @@ a timing SLA. No bridge code change was required.
   5 minutes (configurable), the bridge posts one silence alert and clears it when the run moves again or ends. For Codex
   providers, when the silence alert fires, the bridge performs a single read-only lookup in `~/.codex/logs_2.sqlite`
   (overridable via `BRIDGE_CODEX_LOG`, or `off`) for a matching `codex_core::responses_retry` warning inside the silent
-  window, requiring a positive native `thread_id` match (never guessing from an unattributed time window in the shared
-  log; failing closed with `(no reason logged)` when attribution, the log, or a matching warning is unavailable). Both
+  window, requiring a positive native `thread_id` resolved strictly through the run's active attempt
+  (`attempts[].nativeThreadId` / `providerTurns[].nativeThreadRef`) or linked `providerThreads[].nativeThreadRef` (never
+  treating T3's `run.providerThreadId` record ID as a native ID, and never guessing from an unattributed time window in
+  the shared log; failing closed with `(no reason logged)` when attribution, the log, or a matching warning is
+  unavailable). Both
   go out through the outbox with no mentions (revalidating any unsent queued alert after a restart so resolved episodes
   are withdrawn) and never inject into the running t3 thread.
 - **Watchdog**: findings need the same condition in two snapshots at least 60 s apart.

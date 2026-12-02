@@ -8,7 +8,7 @@ import { DatabaseSync } from "node:sqlite";
 import { type Buffer } from "../lib/buffer.ts";
 import { makeBot } from "../lib/bot.ts";
 import { conversationKeyFor } from "../lib/bots.ts";
-import { lookupCodexRetry, parseCodexRetryBody } from "../lib/codexlog.ts";
+import { extractNativeThreadId, lookupCodexRetry, parseCodexRetryBody } from "../lib/codexlog.ts";
 import { memoryLog } from "../lib/log.ts";
 import {
   DEFAULT_SILENT_TURN_ALERT_MS,
@@ -280,20 +280,83 @@ test("SILENT TURN (#115): alerts once at 5 min when nothing is open and no block
   assert.equal(clear2[0].message_reference?.message_id, alerts2[1].id);
 });
 
-test("CODEX LOG LOOKUP (#115): silence alert includes mapped reason + retry time from Codex SQLite log (matched once); missing/unreadable/ambiguous logs fall back cleanly", async () => {
+test("CODEX LOG LOOKUP (#115): resolves native thread ID via active attempt or linked providerThread in T3 0.1.11 projection; fails closed when unlinked/missing", async () => {
   const nativeTid = "019d2000-1111-7222-8333-444444444444";
   const otherTid = "019d2000-9999-7222-8333-444444444444";
+  const t3PtRecordId = "019d2000-5555-7666-8777-888888888888"; // T3's own ProviderThreadId record id (even UUID-shaped, NOT Codex's native id!)
   const t0 = Date.UTC(2026, 11, 2, 7, 0, 0);
   // Logged 10s after turn went quiet: delay 318s -> retries at 07:05:28 UTC -> "07:05 UTC"
   const logTsSec = Math.floor((t0 + 10_000) / 1000);
   const logBody = `session_loop{thread_id=${nativeTid}}: stream disconnected - retrying sampling request (1/5 in 317.996554632s)... turn_id=019d2000-aaaa-7bbb-8ccc-dddddddddddd retries=1 max_retries=5 sampling_error=Selected model is at capacity. Please try a different model. request_id=req_secret123456`;
 
-  // Pure parser check
+  // Pure parser & T3 0.1.11 projection extraction checks
   const parsed = parseCodexRetryBody(logBody, logTsSec);
   assert.equal(parsed?.reason, "model at capacity");
   assert.equal(new Date(parsed!.retryAtMs!).toISOString().slice(11, 16), "07:05");
 
-  // 1. Exact native thread_id match through makeBot + real SQLite file (even with another thread in the same window!)
+  // Never treats run.providerThreadId itself as the native Codex id (T3 uses it for its own ProviderThreadId record)
+  assert.equal(
+    extractNativeThreadId({ runs: [{ id: "run-1", status: "running", providerThreadId: nativeTid }] }, "run-1"),
+    null,
+    "must not read run.providerThreadId directly as native Codex id",
+  );
+  // Resolves from run.activeAttemptId -> attempts[].nativeThreadId (ignoring superseded attempts and other runs)
+  assert.equal(
+    extractNativeThreadId({
+      runs: [{ id: "run-1", status: "running", providerThreadId: t3PtRecordId, activeAttemptId: "att-2" }],
+      attempts: [
+        { id: "att-1", runId: "run-1", attemptOrdinal: 1, nativeThreadId: otherTid, status: "superseded" },
+        { id: "att-2", runId: "run-1", attemptOrdinal: 2, nativeThreadId: nativeTid, providerThreadId: t3PtRecordId, status: "running" },
+      ],
+      providerThreads: [{ id: t3PtRecordId, driver: "codex", nativeThreadRef: null }],
+    }, "run-1"),
+    nativeTid,
+  );
+  // Ignores superseded attempt when activeAttemptId points to an attempt without a link
+  assert.equal(
+    extractNativeThreadId({
+      runs: [{ id: "run-1", status: "running", activeAttemptId: "att-2" }],
+      attempts: [
+        { id: "att-1", runId: "run-1", attemptOrdinal: 1, nativeThreadId: otherTid, status: "superseded" },
+        { id: "att-2", runId: "run-1", attemptOrdinal: 2, status: "running" },
+      ],
+    }, "run-1"),
+    null,
+  );
+  // Resolves from linked providerThreads[].nativeThreadRef.nativeId (and rejects strength === "none" or non-Codex driver)
+  assert.equal(
+    extractNativeThreadId({
+      runs: [{ id: "run-1", status: "running", providerThreadId: t3PtRecordId, activeAttemptId: "att-1" }],
+      attempts: [{ id: "att-1", runId: "run-1", providerThreadId: t3PtRecordId, status: "running" }],
+      providerThreads: [{ id: t3PtRecordId, driver: "codex", nativeThreadRef: { driver: "codex", nativeId: nativeTid, strength: "strong" } }],
+    }, "run-1"),
+    nativeTid,
+  );
+  assert.equal(
+    extractNativeThreadId({
+      runs: [{ id: "run-1", status: "running", providerThreadId: t3PtRecordId }],
+      providerThreads: [{ id: t3PtRecordId, driver: "codex", nativeThreadRef: { driver: "codex", nativeId: nativeTid, strength: "none" } }],
+    }, "run-1"),
+    null,
+  );
+  assert.equal(
+    extractNativeThreadId({
+      runs: [{ id: "run-1", status: "running", providerThreadId: t3PtRecordId }],
+      providerThreads: [{ id: t3PtRecordId, driver: "claude", nativeThreadRef: { driver: "claude", nativeId: nativeTid, strength: "strong" } }],
+    }, "run-1"),
+    null,
+  );
+  // Resolves from active attempt's linked providerTurns[].nativeThreadRef.nativeId
+  assert.equal(
+    extractNativeThreadId({
+      runs: [{ id: "run-1", status: "running", activeAttemptId: "att-1" }],
+      attempts: [{ id: "att-1", runId: "run-1", providerTurnId: "turn-1", status: "running" }],
+      providerTurns: [{ id: "turn-1", runAttemptId: "att-1", nativeThreadRef: { driver: "codex", nativeId: nativeTid, strength: "strong" } }],
+    }, "run-1"),
+    nativeTid,
+  );
+
+  // 1a. E2E: active attempt carries nativeThreadId (T3 0.1.11 real shape) -> matches Codex log once
   const dbPath = createCodexLogDb([
     { ts: logTsSec, threadId: otherTid, body: `stream disconnected - retrying sampling request (1/5 in 60s)... sampling_error=HTTP 429 rate limit` },
     { ts: logTsSec, threadId: nativeTid, body: logBody },
@@ -309,7 +372,10 @@ test("CODEX LOG LOOKUP (#115): silence alert includes mapped reason + retry time
   const th = w.t3.threads.get(tid)!;
   const run = w.lastRun();
   run.startedAt = new Date(t0).toISOString();
-  run.providerThreadId = nativeTid;
+  run.providerThreadId = t3PtRecordId;
+  run.activeAttemptId = "att-live";
+  th.attempts.push({ id: "att-live", runId: run.runId, attemptOrdinal: 1, nativeThreadId: nativeTid, providerThreadId: t3PtRecordId, status: "running" });
+  th.providerThreads.push({ id: t3PtRecordId, driver: "codex", providerInstanceId: "crewCodex", nativeThreadRef: null });
 
   w.tick(5 * MIN);
   await w.step();
@@ -324,7 +390,26 @@ test("CODEX LOG LOOKUP (#115): silence alert includes mapped reason + retry time
   await w.step();
   assert.equal(lookupCalls, 1, "Codex log is never polled continuously");
 
-  // 2. No native thread_id (even when only 1 thread logged in the window!) -> fails closed with "(no reason logged)"
+  // 1b. E2E: linked providerThreads[].nativeThreadRef.nativeId (no nativeThreadId on attempt) -> matches Codex log
+  const wLinked = world({ codexLogPath: dbPath });
+  await wLinked.bot.accept(wLinked.discord.userSays("linked providerThread case"));
+  await wLinked.step();
+  const thLinked = wLinked.t3.threads.get(wLinked.thread())!;
+  const runLinked = wLinked.lastRun();
+  runLinked.startedAt = new Date(t0).toISOString();
+  runLinked.providerThreadId = t3PtRecordId;
+  runLinked.activeAttemptId = "att-linked";
+  thLinked.attempts.push({ id: "att-linked", runId: runLinked.runId, attemptOrdinal: 1, providerThreadId: t3PtRecordId, status: "running" });
+  thLinked.providerThreads.push({
+    id: t3PtRecordId, driver: "codex", providerInstanceId: "crewCodex",
+    nativeThreadRef: { driver: "codex", nativeId: nativeTid, strength: "strong" },
+  });
+  wLinked.tick(5 * MIN);
+  await wLinked.step();
+  const aLinked = wLinked.discord.botPosts().find((m) => m.content.startsWith("⚠️ Codex has been silent"))!;
+  assert.equal(aLinked.content, "⚠️ Codex has been silent for 5 min: model at capacity, retrying at 07:05 UTC.");
+
+  // 2. Unlinked run (even with UUID run.providerThreadId and 1 single warning in shared log) -> "(no reason logged)"
   const singleDbPath = createCodexLogDb([{ ts: logTsSec, threadId: otherTid, body: logBody }]);
   assert.equal(
     lookupCodexRetry({ logPath: singleDbPath, nativeThreadId: null, windowStartMs: t0, windowEndMs: t0 + 5 * MIN }),
@@ -339,6 +424,7 @@ test("CODEX LOG LOOKUP (#115): silence alert includes mapped reason + retry time
   await wNoTid.bot.accept(wNoTid.discord.userSays("unattributed case"));
   await wNoTid.step();
   wNoTid.lastRun().startedAt = new Date(t0).toISOString();
+  wNoTid.lastRun().providerThreadId = otherTid; // T3 record id only, no providerThreads entry -> must NOT match!
   wNoTid.tick(5 * MIN);
   await wNoTid.step();
   const aNoTid = wNoTid.discord.botPosts().find((m) => m.content.startsWith("⚠️ Codex has been silent"))!;
@@ -349,8 +435,11 @@ test("CODEX LOG LOOKUP (#115): silence alert includes mapped reason + retry time
   const wOther = world({ codexLogPath: singleDbPath });
   await wOther.bot.accept(wOther.discord.userSays("different thread case"));
   await wOther.step();
-  wOther.lastRun().startedAt = new Date(t0).toISOString();
-  wOther.lastRun().providerThreadId = nativeTid;
+  const thOther = wOther.t3.threads.get(wOther.thread())!;
+  const runOther = wOther.lastRun();
+  runOther.startedAt = new Date(t0).toISOString();
+  runOther.activeAttemptId = "att-other";
+  thOther.attempts.push({ id: "att-other", runId: runOther.runId, nativeThreadId: nativeTid, status: "running" });
   wOther.tick(5 * MIN);
   await wOther.step();
   const aOther = wOther.discord.botPosts().find((m) => m.content.startsWith("⚠️ Codex has been silent"))!;
@@ -368,8 +457,11 @@ test("CODEX LOG LOOKUP (#115): silence alert includes mapped reason + retry time
   const wMissing = world({ codexLogPath: join(badDir, "missing.sqlite") });
   await wMissing.bot.accept(wMissing.discord.userSays("missing log"));
   await wMissing.step();
-  wMissing.lastRun().startedAt = new Date(t0).toISOString();
-  wMissing.lastRun().providerThreadId = nativeTid;
+  const thMissing = wMissing.t3.threads.get(wMissing.thread())!;
+  const runMissing = wMissing.lastRun();
+  runMissing.startedAt = new Date(t0).toISOString();
+  runMissing.activeAttemptId = "att-missing";
+  thMissing.attempts.push({ id: "att-missing", runId: runMissing.runId, nativeThreadId: nativeTid, status: "running" });
   wMissing.tick(5 * MIN);
   await wMissing.step();
   const aMissing = wMissing.discord.botPosts().find((m) => m.content.startsWith("⚠️ Codex has been silent"))!;

@@ -11,7 +11,7 @@
 import { lstatSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { mapProviderReason } from "./stuck.ts";
-import type { ModelSelection, Projection } from "./types.ts";
+import type { ModelSelection, Projection, ProjectionNativeRef } from "./types.ts";
 
 export interface CodexRetryInfo {
   reason: string | null;
@@ -29,53 +29,101 @@ const NATIVE_THREAD_ID = /^[0-9a-f-]{16,64}$/i;
 const DELAY_RE = /\bin\s+(\d+(?:\.\d+)?)\s*(ms|s|m)\b/i;
 const MAX_RETRY_DELAY_MS = 24 * 60 * 60_000;
 
+const validNativeId = (v: unknown): string | null =>
+  typeof v === "string" && NATIVE_THREAD_ID.test(v.trim()) ? v.trim() : null;
+
+const codexNativeIdFromRef = (ref: ProjectionNativeRef | null | undefined): string | null => {
+  if (!ref || typeof ref !== "object") return null;
+  if (ref.strength === "none") return null;
+  if (typeof ref.driver === "string" && ref.driver && !/codex/i.test(ref.driver)) return null;
+  return validNativeId(ref.nativeId);
+};
+
+function resolveRunContext(projection: Projection | null | undefined, runId: string | null | undefined) {
+  const run = runId ? projection?.runs?.find((r) => r?.id === runId) ?? null : null;
+  const attempts = Array.isArray(projection?.attempts) ? projection!.attempts : [];
+  const activeAttempt = run && typeof run.activeAttemptId === "string" && run.activeAttemptId
+    ? attempts.find((a) => a?.id === run.activeAttemptId && a.runId === run.id) ?? null
+    : null;
+  const providerThreads = Array.isArray(projection?.providerThreads) ? projection!.providerThreads : [];
+  const attemptProviderThread = activeAttempt?.providerThreadId
+    ? providerThreads.find((t) => t?.id === activeAttempt.providerThreadId) ?? null
+    : null;
+  const runProviderThread = run?.providerThreadId
+    ? providerThreads.find((t) => t?.id === run.providerThreadId) ?? null
+    : null;
+  return { run, activeAttempt, providerThreads, attemptProviderThread, runProviderThread };
+}
+
 export function isCodexProvider(
   projection: Projection | null | undefined,
   runId: string | null | undefined,
   modelSelection: Pick<ModelSelection, "instanceId" | "model">,
 ): boolean {
-  const run = runId ? projection?.runs?.find((r) => r?.id === runId) : undefined;
-  const kind = run?.providerKind ?? projection?.thread?.session?.providerKind ?? projection?.session?.providerKind ?? null;
-  if (typeof kind === "string" && /codex/i.test(kind)) return true;
+  const { run, attemptProviderThread, runProviderThread } = resolveRunContext(projection, runId);
+  const pt = attemptProviderThread ?? runProviderThread;
+  if (typeof pt?.driver === "string" && pt.driver) return /codex/i.test(pt.driver);
+  const sessions = Array.isArray(projection?.providerSessions) ? projection!.providerSessions : [];
+  const ps = pt?.providerSessionId
+    ? sessions.find((s) => s?.id === pt.providerSessionId)
+    : run?.providerInstanceId
+      ? sessions.findLast((s) => s?.providerInstanceId === run.providerInstanceId)
+      : undefined;
+  if (typeof ps?.driver === "string" && ps.driver) return /codex/i.test(ps.driver);
   if (typeof run?.providerInstanceId === "string" && /codex/i.test(run.providerInstanceId)) return true;
+  if (typeof run?.modelSelection?.model === "string" && /codex/i.test(run.modelSelection.model)) return true;
   if (/codex/i.test(modelSelection.instanceId) || /codex/i.test(modelSelection.model)) return true;
   return false;
 }
 
+// Resolve the native Codex thread ID strictly from the target run's active attempt or linked provider-thread record
+// in T3's projection contract:
+//   1. attempts[] matching run.activeAttemptId (with a.runId === run.id): attempt.nativeThreadId,
+//      then its linked providerTurns[].nativeThreadRef.nativeId,
+//      then its linked providerThreads[].nativeThreadRef.nativeId;
+//   2. providerThreads[] matching run.providerThreadId: providerThread.nativeThreadRef.nativeId.
+// Never treats run.providerThreadId itself (T3's own ProviderThreadId record ID) as a native Codex thread ID, and
+// never guesses from superseded attempts or unrelated runs/threads.
 export function extractNativeThreadId(
   projection: Projection | null | undefined,
   runId: string | null | undefined,
 ): string | null {
-  if (!projection) return null;
-  const run = runId ? projection.runs?.find((r) => r?.id === runId) : undefined;
-  const candidates: unknown[] = [
-    run?.providerThreadId,
-    run?.providerSessionId,
-    projection.thread?.providerThreadId,
-    projection.thread?.providerSessionId,
-    projection.thread?.session?.providerThreadId,
-    projection.thread?.session?.providerSessionId,
-    projection.session?.providerThreadId,
-    projection.session?.providerSessionId,
-  ];
-  if (Array.isArray(projection.sessions)) {
-    const inst = run?.providerInstanceId;
-    for (const s of projection.sessions) {
-      if (inst && s?.providerInstanceId && s.providerInstanceId !== inst) continue;
-      candidates.push(s?.providerThreadId, s?.providerSessionId);
+  const { run, activeAttempt, providerThreads, attemptProviderThread, runProviderThread } = resolveRunContext(projection, runId);
+  if (!run) return null;
+
+  if (activeAttempt) {
+    const attemptDriver = attemptProviderThread?.driver ?? null;
+    if (!attemptDriver || /codex/i.test(attemptDriver)) {
+      const direct = validNativeId(activeAttempt.nativeThreadId);
+      if (direct) return direct;
     }
-  }
-  if (runId && Array.isArray(projection.runtimeRequests)) {
-    const nodeIds = new Set((projection.nodes ?? []).filter((n) => n?.runId === runId).map((n) => n.id));
-    for (const req of projection.runtimeRequests) {
-      if (req?.nodeId && nodeIds.has(req.nodeId)) {
-        candidates.push((req.responseCapability as { providerSessionId?: unknown } | null | undefined)?.providerSessionId);
+    const turns = Array.isArray(projection?.providerTurns) ? projection!.providerTurns : [];
+    const turn = activeAttempt.providerTurnId
+      ? turns.find((t) => t?.id === activeAttempt.providerTurnId && (t.runAttemptId == null || t.runAttemptId === activeAttempt.id)) ?? null
+      : turns.reduce<(typeof turns)[number] | null>(
+          (best, t) => (t?.runAttemptId === activeAttempt.id && (!best || (t.ordinal ?? -Infinity) > (best.ordinal ?? -Infinity)) ? t : best),
+          null,
+        );
+    const fromTurn = codexNativeIdFromRef(turn?.nativeThreadRef);
+    if (fromTurn) return fromTurn;
+    if (turn?.providerThreadId) {
+      const turnPt = providerThreads.find((t) => t?.id === turn.providerThreadId) ?? null;
+      if (turnPt && (!turnPt.driver || /codex/i.test(turnPt.driver))) {
+        const fromTurnPt = codexNativeIdFromRef(turnPt.nativeThreadRef);
+        if (fromTurnPt) return fromTurnPt;
       }
     }
+    if (attemptProviderThread && (!attemptProviderThread.driver || /codex/i.test(attemptProviderThread.driver))) {
+      const fromAttemptPt = codexNativeIdFromRef(attemptProviderThread.nativeThreadRef);
+      if (fromAttemptPt) return fromAttemptPt;
+    }
   }
-  for (const c of candidates) {
-    if (typeof c === "string" && NATIVE_THREAD_ID.test(c.trim())) return c.trim();
+
+  if (runProviderThread && (!runProviderThread.driver || /codex/i.test(runProviderThread.driver))) {
+    const fromRunPt = codexNativeIdFromRef(runProviderThread.nativeThreadRef);
+    if (fromRunPt) return fromRunPt;
   }
+
   return null;
 }
 

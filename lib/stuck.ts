@@ -15,7 +15,7 @@
 //   - one alert per batch and status episode: skipped when alerted_episode === episode.
 //   - the text names the agent only: no batch/message/request/run ids, no paths, no raw command or error text. An
 //     escalated batch shows the reconcile state word (e.g. "payload-mismatch") if its last_error starts with one.
-import type { ApprovalRequestKind, BatchRow, BatchStatus, BlockingRequestKind, Projection, ProjectionNode, ProjectionTurnItem } from "./types.ts";
+import type { ApprovalRequestKind, BatchRow, BatchStatus, BlockingRequestKind, Projection, ProjectionNode, ProjectionTurnItem, ThreadRead } from "./types.ts";
 
 export type StuckLimits = Partial<Record<BatchStatus, number>>;
 export interface StuckAlert { batchId: number; episode: number; conversationKey: string; status: BatchStatus; ageMs: number; text: string }
@@ -52,6 +52,28 @@ const TERMINAL_STATUSES = new Set(["completed", "failed", "cancelled", "interrup
 const OPEN_ITEM_STATUSES = new Set(["running", "pending", "in_progress"]);
 const BLOCKING_KINDS = new Set<BlockingRequestKind>(["command", "file-read", "file-change", "mcp-elicitation", "permission", "user_input"]);
 const NONBLOCKING_CARD_TYPES = new Set(["secret_request", "link_request", "feedback_request"]);
+const TOOL_ITEM_TYPES = new Set([
+  "command_execution",
+  "file_change",
+  "file_read",
+  "file_search",
+  "web_search",
+  "dynamic_tool",
+  "mcp_tool_call",
+  "tool_call",
+  "subagent",
+]);
+// Real progress items that advance or clear a silent-turn timer; "Provider retry" is explicitly excluded (#117).
+const PROGRESS_ITEM_TYPES = new Set([
+  ...TOOL_ITEM_TYPES,
+  "assistant_message",
+  "reasoning",
+  "proposed_plan",
+  "todo_list",
+  "compaction",
+  "approval_request",
+  "user_input_request",
+]);
 
 export const REQUEST_KIND_LABELS: Record<BlockingRequestKind, string> = {
   command: "shell command approval",
@@ -201,7 +223,9 @@ export interface ProviderRetryEpisode {
   status: "retrying" | "recovered";
   reason: string | null;
   attempt: number | null;
+  latestAttempt: number | null;
   maxAttempts: number | null;
+  retryCount: number;
 }
 export interface SilentTurnFinding {
   runId: string;
@@ -295,8 +319,55 @@ const parseIsoMs = (v: unknown): number | null => {
   return Number.isFinite(ms) ? ms : null;
 };
 
-// Inspect t3 projection.turnItems for "Provider retry" / "Provider recovered" items on one run (#115).
-// Groups consecutive retries until "Provider recovered" into a single episode keyed by the first retry item.
+const isProviderRecoveredItem = (item: ProjectionTurnItem): boolean =>
+  item.type === "error" && typeof item.title === "string" && item.title.trim().toLowerCase() === "provider recovered";
+
+// Count tool calls executed by one run across projection.turnItems and (when complete) read.items (#117).
+// Returns null if neither projection nor a complete read is available (never guesses "no tools ran").
+export function countRunToolCalls(
+  projection: Projection | null | undefined,
+  read: ThreadRead | null | undefined,
+  targetRunId: string | null | undefined,
+): number | null {
+  if (!targetRunId) return null;
+  const hasProj = Boolean(projection && Array.isArray(projection.turnItems));
+  const readComplete = Boolean(
+    read && Array.isArray(read.items)
+    && (read.thread?.itemCount === undefined || read.items.length >= read.thread.itemCount),
+  );
+  if (!hasProj && !readComplete) return null;
+  const seenIds = new Set<string>();
+  let count = 0;
+  let projCount = 0;
+  if (hasProj) {
+    for (const item of projection!.turnItems!) {
+      if (!item || item.runId !== targetRunId || !TOOL_ITEM_TYPES.has(item.type)) continue;
+      if (typeof item.id === "string" && item.id) {
+        if (seenIds.has(item.id)) continue;
+        seenIds.add(item.id);
+      }
+      count++;
+      projCount++;
+    }
+  }
+  if (readComplete) {
+    for (const item of read!.items!) {
+      if (!item || item.runId !== targetRunId || !TOOL_ITEM_TYPES.has(item.type)) continue;
+      if (typeof item.itemId === "string" && item.itemId) {
+        if (seenIds.has(item.itemId)) continue;
+        seenIds.add(item.itemId);
+        count++;
+      } else if (projCount === 0) {
+        count++;
+      }
+    }
+  }
+  return count;
+}
+
+// Inspect t3 projection.turnItems for "Provider retry" / "Provider recovered" items on one run (#115, #117).
+// Groups consecutive retries until "Provider recovered" into a single episode keyed by the first retry item,
+// tracking the latest attempt number, retry count, and latest mapped reason for failure reporting.
 export function findProviderRetryState(
   projection: Projection | null | undefined,
   targetRunId: string | null | undefined,
@@ -324,10 +395,11 @@ export function findProviderRetryState(
   let episodeNum = 0;
   for (const ev of events) {
     if (ev.kind === "retry") {
+      const attempt = typeof ev.item.retry?.attempt === "number" && Number.isInteger(ev.item.retry.attempt) && ev.item.retry.attempt > 0 ? ev.item.retry.attempt : null;
+      const maxAttempts = typeof ev.item.retry?.maxAttempts === "number" && Number.isInteger(ev.item.retry.maxAttempts) && ev.item.retry.maxAttempts > 0 ? ev.item.retry.maxAttempts : null;
+      const mapped = mapProviderReason(ev.item.failure);
       if (!current || current.status === "recovered") {
         episodeNum++;
-        const attempt = typeof ev.item.retry?.attempt === "number" && Number.isInteger(ev.item.retry.attempt) && ev.item.retry.attempt > 0 ? ev.item.retry.attempt : null;
-        const maxAttempts = typeof ev.item.retry?.maxAttempts === "number" && Number.isInteger(ev.item.retry.maxAttempts) && ev.item.retry.maxAttempts > 0 ? ev.item.retry.maxAttempts : null;
         const stableId = typeof ev.item.id === "string" && ev.item.id ? ev.item.id
           : typeof ev.item.createdAt === "string" && ev.item.createdAt ? ev.item.createdAt
           : `ep${episodeNum}`;
@@ -335,10 +407,17 @@ export function findProviderRetryState(
           runId: targetRunId,
           episodeKey: `${targetRunId}:${stableId}`,
           status: "retrying",
-          reason: mapProviderReason(ev.item.failure),
+          reason: mapped,
           attempt,
+          latestAttempt: attempt,
           maxAttempts,
+          retryCount: 1,
         };
+      } else {
+        current.retryCount += 1;
+        if (attempt !== null) current.latestAttempt = current.latestAttempt !== null ? Math.max(current.latestAttempt, attempt) : attempt;
+        if (maxAttempts !== null) current.maxAttempts = maxAttempts;
+        if (mapped !== null) current.reason = mapped;
       }
     } else if (current && current.status === "retrying") {
       current.status = "recovered";
@@ -361,18 +440,51 @@ export function providerRetryAlertText(
     : `⚠️ ${label}: the provider is retrying.`;
 }
 
+const terminalVerb = (runStatus: string): string =>
+  runStatus === "failed" ? "failed"
+    : runStatus === "interrupted" ? "was interrupted"
+    : runStatus === "cancelled" ? "was cancelled"
+    : runStatus === "rolled_back" ? "was rolled back"
+    : `ended (${runStatus})`;
+
+const toolCallsClause = (toolCalls: number | null | undefined, runStatus: string): string => {
+  if (toolCalls === 0) return "no tools ran, nothing was changed; resend or hand off";
+  if (typeof toolCalls === "number" && toolCalls > 0) {
+    const noun = toolCalls === 1 ? "1 tool call" : `${toolCalls} tool calls`;
+    const when = runStatus === "failed" ? "the failure" : "it ended";
+    return `${noun} ran before ${when}; check before resending`;
+  }
+  return "check what ran before resending";
+};
+
 export function providerRetryClearText(
   outcome: "recovered" | "ended",
   runStatus: string | null | undefined,
   label: string,
+  { reason = null, attempts = null, escalated = false, toolCalls = null }: {
+    reason?: string | null; attempts?: number | null; escalated?: boolean; toolCalls?: number | null;
+  } = {},
 ): string {
   if (outcome === "recovered") return `✅ ${label}: the provider recovered.`;
   if (runStatus === "completed") return `✅ ${label}: the provider retry wait is over; the turn finished.`;
-  if (runStatus && TERMINAL_STATUSES.has(runStatus)) return `✅ ${label}: the turn ended (${runStatus}).`;
+  if (runStatus && TERMINAL_STATUSES.has(runStatus)) {
+    const verb = terminalVerb(runStatus);
+    const attemptPhrase = typeof attempts === "number" && Number.isInteger(attempts) && attempts > 0
+      ? `after ${attempts} ${attempts === 1 ? "attempt" : "attempts"}`
+      : null;
+    const detail = [reason, attemptPhrase].filter(Boolean).join(" ");
+    const head = `❌ ${label}'s turn ${verb}${detail ? `: ${detail}` : ""}`;
+    if (escalated) {
+      return `${head} — ${toolCallsClause(toolCalls, runStatus)}. Newer messages for ${label} wait behind it until a person resolves it.`;
+    }
+    return `${head}.`;
+  }
   return `✅ ${label}: the provider retry wait is over.`;
 }
 
-// Detect a live sent turn with no open turn items, no pending blocking request, and no activity for >= limitMs (#115).
+// Detect a live sent turn with no open real-progress turn items, no pending blocking request, and no real progress for >= limitMs (#115, #117).
+// "Provider retry" items are NOT progress and never clear or reset the silence clock; only real progress items
+// (assistant output, tool items, pending requests, compaction) or "Provider recovered" do.
 export function findSilentTurn(
   projection: Projection | null | undefined,
   targetRunId: string | null | undefined,
@@ -387,6 +499,7 @@ export function findSilentTurn(
   let maxItemMs: number | null = null;
   for (const item of projection.turnItems ?? []) {
     if (!item || item.runId !== targetRunId) continue;
+    if (!PROGRESS_ITEM_TYPES.has(item.type) && !isProviderRecoveredItem(item)) continue;
     if (typeof item.status === "string" && OPEN_ITEM_STATUSES.has(item.status)) return null;
     const ts = parseIsoMs(item.updatedAt) ?? parseIsoMs(item.createdAt);
     if (ts !== null && (maxItemMs === null || ts > maxItemMs)) maxItemMs = ts;
@@ -419,9 +532,20 @@ export function silentTurnAlertText(
     : `⚠️ ${label} has been silent for ${mins} min with nothing running.`;
 }
 
-export function silentTurnClearText(runStatus: string | null | undefined, label: string): string {
+export function silentTurnClearText(
+  runStatus: string | null | undefined,
+  label: string,
+  { escalated = false, toolCalls = null }: { escalated?: boolean; toolCalls?: number | null } = {},
+): string {
   if (runStatus === "completed") return `✅ ${label}: the silent turn finished.`;
-  if (runStatus && TERMINAL_STATUSES.has(runStatus)) return `✅ ${label}: the silent turn ended (${runStatus}).`;
+  if (runStatus && TERMINAL_STATUSES.has(runStatus)) {
+    const verb = terminalVerb(runStatus);
+    const head = `❌ ${label}'s silent turn ${verb}`;
+    if (escalated) {
+      return `${head} — ${toolCallsClause(toolCalls, runStatus)}. Newer messages for ${label} wait behind it until a person resolves it.`;
+    }
+    return `${head}.`;
+  }
   return `✅ ${label} is moving again.`;
 }
 

@@ -12,6 +12,7 @@ import { extractNativeThreadId, lookupCodexRetry, parseCodexRetryBody } from "..
 import { memoryLog } from "../lib/log.ts";
 import {
   DEFAULT_SILENT_TURN_ALERT_MS,
+  countRunToolCalls,
   mapProviderReason,
 } from "../lib/stuck.ts";
 import { fakeDiscord, fakeT3, HUMAN_ID } from "./fakes.ts";
@@ -191,9 +192,15 @@ test("PROVIDER RETRY (#115): posts once per episode with mapped reason and no ra
 
   w.t3.fail(tid, run.runId);
   await w.step();
-  const endClear = w.discord.botPosts().filter((m) => m.content.startsWith("✅ Codex:")).at(-1)!;
-  assert.equal(endClear.content, "✅ Codex: the turn ended (failed).");
-  assert.equal(endClear.message_reference?.message_id, retry2[1].id);
+  const endFail = w.discord.botPosts().filter((m) => m.content.startsWith("❌ Codex's turn failed")).at(-1)!;
+  assert.equal(
+    endFail.content,
+    "❌ Codex's turn failed: after 1 attempt — no tools ran, nothing was changed; resend or hand off. Newer messages for Codex wait behind it until a person resolves it.",
+  );
+  assert.equal(endFail.message_reference?.message_id, retry2[1].id);
+  assert.equal(w.discord.botPosts().filter((m) => m.content.includes("Stuck, needs help")).length, 0, "no duplicate stuck alert");
+  await w.step();
+  assert.equal(w.discord.botPosts().filter((m) => m.content.includes("Stuck, needs help")).length, 0, "still no duplicate stuck alert on subsequent step");
 });
 
 test("SILENT TURN (#115): alerts once at 5 min when nothing is open and no blocking request is pending; stays quiet with running command or pending approval; clears when moving again or ended", async () => {
@@ -512,4 +519,351 @@ test("CRASH RECOVERY (#115): unsent queued provider-retry and silent-turn alerts
   const posts2 = w2.discord.botPosts();
   assert.equal(posts2.filter((m) => m.content.includes("silent")).length, 0, "stale unsent silence alert withdrawn");
   assert.equal(posts2.filter((m) => m.content === "done after restart").length, 1, "reply still delivers cleanly");
+});
+
+test("CAPACITY EPISODE REPLAY (#117): 2026-12-02 sequence posts silence alert -> retry line -> one ❌ failure message with 'no tools ran' (no 'moving again', no duplicate stuck alert)", async () => {
+  const nativeTid = "019d2000-1111-7222-8333-555555555555";
+  const t3PtRecordId = "019d2000-6666-7666-8777-888888888888";
+  const tStart = Date.UTC(2026, 11, 2, 14, 19, 19);
+  const logTsSec = Math.floor((tStart + 20_000) / 1000);
+  // Delay 360s from 14:19:39 -> retrying at 14:25:39 UTC -> "14:25 UTC"
+  const logBody = `session_loop{thread_id=${nativeTid}}: stream disconnected - retrying sampling request (1/5 in 360.0s)... sampling_error=Selected model is at capacity. request_id=req_replay999999`;
+  const dbPath = createCodexLogDb([{ ts: logTsSec, threadId: nativeTid, body: logBody }]);
+
+  const w = world({ codexLogPath: dbPath });
+  // Advance clock to 14:19:19 UTC
+  w.tick(tStart - w.now());
+  await w.bot.accept(w.discord.userSays("review PR #80"));
+  await w.step();
+  const tid = w.thread();
+  const th = w.t3.threads.get(tid)!;
+  const run = w.lastRun();
+  run.startedAt = new Date(tStart).toISOString();
+  run.providerThreadId = t3PtRecordId;
+  run.activeAttemptId = "att-2dec";
+  th.attempts.push({ id: "att-2dec", runId: run.runId, attemptOrdinal: 1, nativeThreadId: nativeTid, providerThreadId: t3PtRecordId, status: "running" });
+  th.providerThreads.push({ id: t3PtRecordId, driver: "codex", providerInstanceId: "crewCodex", nativeThreadRef: null });
+
+  // 14:24:19 -> silence alert fires once with mapped reason + retry time
+  w.tick(5 * MIN);
+  await w.step();
+  assert.equal(w.discord.botPosts().length, 1);
+  assert.equal(w.discord.botPosts()[0].content, "⚠️ Codex has been silent for 5 min: model at capacity, retrying at 14:25 UTC.");
+
+  // 14:25:42 -> Provider retry (attempt 2 of 5) arrives: posts retry line ONLY, must NOT clear silence alert or post "moving again"
+  w.tick(83_000);
+  th.turnItems.push({
+    id: "retry-2", type: "error", title: "Provider retry", runId: run.runId,
+    createdAt: new Date(w.now()).toISOString(),
+    updatedAt: new Date(w.now()).toISOString(),
+    failure: { class: "capacity", message: "Selected model is at capacity. request_id=req_22222222" },
+    retry: { attempt: 2, maxAttempts: 5 },
+  });
+  await w.step();
+  assert.equal(w.discord.botPosts().length, 2, "only silence alert + retry line; no 'moving again'");
+  assert.equal(w.discord.botPosts()[1].content, "⚠️ Codex: the provider is retrying (model at capacity, attempt 2 of 5).");
+  assert.equal(w.discord.botPosts().filter((m) => m.content.includes("moving again")).length, 0);
+
+  // Attempts 3, 4, 5 arrive -> still no extra retry posts and no "moving again"
+  for (const attempt of [3, 4, 5]) {
+    w.tick(2 * MIN);
+    th.turnItems.push({
+      id: `retry-${attempt}`, type: "error", title: "Provider retry", runId: run.runId,
+      createdAt: new Date(w.now()).toISOString(),
+      updatedAt: new Date(w.now()).toISOString(),
+      failure: { class: "capacity", message: `Selected model is at capacity. request_id=req_${attempt}00000` },
+      retry: { attempt, maxAttempts: 5 },
+    });
+    await w.step();
+  }
+  assert.equal(w.discord.botPosts().length, 2, "subsequent retries in the same episode post nothing");
+
+  // 14:35:42 -> run fails (retries exhausted), batch escalates -> ONE ❌ failure message with "no tools ran"
+  w.tick(4 * MIN);
+  const sendsBeforeFail = w.t3.sends().length;
+  w.t3.fail(tid, run.runId);
+  await w.step();
+  await w.step(); // subsequent step's alertsPass() must NOT emit a second stuck alert
+  const posts = w.discord.botPosts();
+  assert.equal(posts.length, 3, "exact sequence: silence alert -> retry line -> one ❌ failure message");
+  assert.equal(
+    posts[2].content,
+    "❌ Codex's turn failed: model at capacity after 5 attempts — no tools ran, nothing was changed; resend or hand off. Newer messages for Codex wait behind it until a person resolves it.",
+  );
+  assert.equal(posts[2].message_reference?.message_id, posts[1].id, "failure message replies to the retry line");
+  for (const p of posts) assertNoLeaks(p.content);
+  assert.equal(w.t3.sends().length, sendsBeforeFail, "no automatic resend");
+  const openBatches = w.buffer.openBatches(conversationKeyFor("codex", CH));
+  assert.equal(openBatches.length, 1);
+  assert.equal(openBatches[0].status, "escalated", "batch stays escalated for a human decision");
+
+  // When a person manually resolves the escalated batch, the follow-up replies to that ❌ failure message
+  w.buffer.resolve(openBatches[0].id, { by: "operator", note: "checked: no tools ran" });
+  await w.step();
+  const clearPost = w.discord.botPosts().at(-1)!;
+  assert.ok(clearPost.content.startsWith("✅ The stuck alert above is over:"));
+  assert.equal(clearPost.message_reference?.message_id, posts[2].id);
+});
+
+test("RECOVERY & REAL PROGRESS (#117): run that recovers after silence + retry gets ✅; real progress clears silence alert while Provider retry does not", async () => {
+  // 1. Silence alert -> Provider retry -> Provider recovered -> ✅ recovery post, no bogus "moving again"
+  const w = world({ botKey: "gem", botName: "Gem", instanceId: "crewGem", model: "gemini-4-neon" });
+  await w.bot.accept(w.discord.userSays("recover test"));
+  await w.step();
+  const tid = w.thread();
+  const th = w.t3.threads.get(tid)!;
+  const run = w.lastRun();
+  run.startedAt = new Date(w.now()).toISOString();
+
+  w.tick(5 * MIN);
+  await w.step();
+  assert.equal(w.discord.botPosts().length, 1);
+  assert.equal(w.discord.botPosts()[0].content, "⚠️ Gem has been silent for 5 min with nothing running.");
+
+  w.tick(30_000);
+  th.turnItems.push({
+    id: "r-1", type: "error", title: "Provider retry", runId: run.runId,
+    createdAt: new Date(w.now()).toISOString(), updatedAt: new Date(w.now()).toISOString(),
+    failure: { class: "capacity", message: "Selected model is at capacity" },
+    retry: { attempt: 1, maxAttempts: 3 },
+  });
+  await w.step();
+  assert.equal(w.discord.botPosts().length, 2, "Provider retry does not clear silence alert");
+  assert.equal(w.discord.botPosts()[1].content, "⚠️ Gem: the provider is retrying (model at capacity, attempt 1 of 3).");
+
+  w.tick(30_000);
+  th.turnItems.push({
+    id: "rec-1", type: "error", title: "Provider recovered", runId: run.runId,
+    createdAt: new Date(w.now()).toISOString(), updatedAt: new Date(w.now()).toISOString(),
+  });
+  await w.step();
+  assert.equal(w.discord.botPosts().length, 3, "Provider recovered posts one ✅ recovery notice");
+  assert.equal(w.discord.botPosts()[2].content, "✅ Gem: the provider recovered.");
+  assert.equal(w.discord.botPosts()[2].message_reference?.message_id, w.discord.botPosts()[1].id);
+
+  // 2. Real assistant output clears a standalone silence alert with ✅ moving again
+  const w2 = world({ botKey: "gem", botName: "Gem", instanceId: "crewGem", model: "gemini-4-neon" });
+  await w2.bot.accept(w2.discord.userSays("assistant output test"));
+  await w2.step();
+  const th2 = w2.t3.threads.get(w2.thread())!;
+  const run2 = w2.lastRun();
+  run2.startedAt = new Date(w2.now()).toISOString();
+  w2.tick(5 * MIN);
+  await w2.step();
+  assert.equal(w2.discord.botPosts().length, 1);
+
+  w2.tick(10_000);
+  th2.turnItems.push({
+    id: "msg-1", type: "assistant_message", runId: run2.runId, status: "running",
+    updatedAt: new Date(w2.now()).toISOString(),
+  });
+  await w2.step();
+  assert.equal(w2.discord.botPosts().length, 2);
+  assert.equal(w2.discord.botPosts()[1].content, "✅ Gem is moving again.");
+});
+
+test("TOOL CALL COUNT ON FAILURE (#117): reports 0, 1, and N tool calls accurately, deduplicates across projection/read, and uses ❌ for failed/interrupted/cancelled runs", async () => {
+  // Pure unit checks for countRunToolCalls (0, 1, N, dedupe by id, fail closed when neither projection nor complete read)
+  assert.equal(countRunToolCalls({ runs: [], turnItems: [{ id: "e1", type: "error", title: "Provider retry", runId: "r1" }] }, null, "r1"), 0);
+  assert.equal(
+    countRunToolCalls(
+      { runs: [], turnItems: [{ id: "t1", type: "command_execution", runId: "r1" }, { id: "t2", type: "file_change", runId: "r1" }, { id: "t3", type: "command_execution", runId: "other" }] },
+      { items: [{ itemId: "t1", type: "command_execution", runId: "r1" }, { itemId: "t4", type: "dynamic_tool", runId: "r1" }] },
+      "r1",
+    ),
+    3,
+  );
+  assert.equal(countRunToolCalls(null, { thread: { itemCount: 10 }, items: [{ type: "user_message", runId: "r1" }] }, "r1"), null, "incomplete head-only read returns null");
+
+  // E2E with 1 tool call -> singular "1 tool call ran before the failure; check before resending"
+  const w1 = world();
+  await w1.bot.accept(w1.discord.userSays("one tool task"));
+  await w1.step();
+  const tid1 = w1.thread();
+  const th1 = w1.t3.threads.get(tid1)!;
+  const run1 = w1.lastRun();
+  th1.turnItems.push({
+    id: "cmd-1", type: "command_execution", runId: run1.runId, status: "completed",
+    updatedAt: new Date(w1.now()).toISOString(),
+  });
+  th1.turnItems.push({
+    id: "retry-1", type: "error", title: "Provider retry", runId: run1.runId,
+    createdAt: new Date(w1.now() + 5_000).toISOString(), updatedAt: new Date(w1.now() + 5_000).toISOString(),
+    failure: { class: "rate_limit", message: "HTTP 429 rate limit" },
+    retry: { attempt: 1, maxAttempts: 3 },
+  });
+  await w1.step();
+  th1.turnItems.push({
+    id: "retry-2", type: "error", title: "Provider retry", runId: run1.runId,
+    createdAt: new Date(w1.now() + 30_000).toISOString(), updatedAt: new Date(w1.now() + 30_000).toISOString(),
+    failure: { class: "rate_limit", message: "HTTP 429 rate limit" },
+    retry: { attempt: 3, maxAttempts: 3 },
+  });
+  w1.t3.fail(tid1, run1.runId);
+  await w1.step();
+  await w1.step();
+  const posts1 = w1.discord.botPosts();
+  assert.equal(posts1.length, 2, "retry alert + one combined ❌ failure message");
+  assert.equal(
+    posts1[1].content,
+    "❌ Codex's turn failed: rate limited after 3 attempts — 1 tool call ran before the failure; check before resending. Newer messages for Codex wait behind it until a person resolves it.",
+  );
+
+  // E2E with 3 tool calls + interrupted run -> plural "3 tool calls ran before it ended; check before resending" with ❌
+  const w3 = world();
+  await w3.bot.accept(w3.discord.userSays("three tools task"));
+  await w3.step();
+  const tid3 = w3.thread();
+  const th3 = w3.t3.threads.get(tid3)!;
+  const run3 = w3.lastRun();
+  th3.turnItems.push(
+    { id: "c1", type: "command_execution", runId: run3.runId, status: "completed", updatedAt: new Date(w3.now()).toISOString() },
+    { id: "c2", type: "file_change", runId: run3.runId, status: "completed", updatedAt: new Date(w3.now()).toISOString() },
+    { id: "c3", type: "dynamic_tool", runId: run3.runId, status: "completed", updatedAt: new Date(w3.now()).toISOString() },
+    { id: "r1", type: "error", title: "Provider retry", runId: run3.runId, createdAt: new Date(w3.now() + 5_000).toISOString(), updatedAt: new Date(w3.now() + 5_000).toISOString(), failure: { class: "timeout" }, retry: { attempt: 2, maxAttempts: 4 } },
+  );
+  await w3.step();
+  w3.t3.interrupted(tid3, run3.runId);
+  await w3.step();
+  await w3.step();
+  const posts3 = w3.discord.botPosts();
+  assert.equal(posts3.length, 2, "retry alert + one combined ❌ interrupted message");
+  assert.equal(
+    posts3[1].content,
+    "❌ Codex's turn was interrupted: provider timed out after 2 attempts — 3 tool calls ran before it ended; check before resending. Newer messages for Codex wait behind it until a person resolves it.",
+  );
+  for (const p of [...posts1, ...posts3]) assertNoLeaks(p.content);
+});
+
+test("IN-PLACE SAME-ID RETRY UPDATES (#117): mutating the original retry item to recovered or terminal failure uses its final state, reason, and attempt count", async () => {
+  // 1a. Same-ID in-place recovery (title -> "Provider recovered", status -> "completed") after silence + retry
+  const wRec = world();
+  await wRec.bot.accept(wRec.discord.userSays("in-place recovery"));
+  await wRec.step();
+  const tidRec = wRec.thread();
+  const thRec = wRec.t3.threads.get(tidRec)!;
+  const runRec = wRec.lastRun();
+  runRec.startedAt = new Date(wRec.now()).toISOString();
+
+  wRec.tick(5 * MIN);
+  await wRec.step();
+  assert.equal(wRec.discord.botPosts().length, 1);
+
+  wRec.tick(30_000);
+  const retryItem = {
+    id: "retry-same-1", type: "error", title: "Provider retry" as string | null, status: "running" as string | null, runId: runRec.runId,
+    createdAt: new Date(wRec.now()).toISOString(), updatedAt: new Date(wRec.now()).toISOString(),
+    failure: { class: "capacity", message: "Selected model is at capacity" },
+    retry: { attempt: 1, maxAttempts: 5 },
+  };
+  thRec.turnItems.push(retryItem);
+  await wRec.step();
+  assert.equal(wRec.discord.botPosts().length, 2, "silence alert + retry line; no 'moving again'");
+  assert.equal(wRec.discord.botPosts()[1].content, "⚠️ Codex: the provider is retrying (model at capacity, attempt 1 of 5).");
+
+  // Mutate the SAME item in place to attempt 2 -> still retrying, no extra post
+  wRec.tick(30_000);
+  retryItem.retry = { attempt: 2, maxAttempts: 5 };
+  retryItem.updatedAt = new Date(wRec.now()).toISOString();
+  await wRec.step();
+  assert.equal(wRec.discord.botPosts().length, 2);
+
+  // Mutate the SAME item in place to "Provider recovered" / status "completed"
+  wRec.tick(30_000);
+  retryItem.title = "Provider recovered";
+  retryItem.status = "completed";
+  retryItem.updatedAt = new Date(wRec.now()).toISOString();
+  await wRec.step();
+  assert.equal(wRec.discord.botPosts().length, 3);
+  assert.equal(wRec.discord.botPosts()[2].content, "✅ Codex: the provider recovered.");
+  assert.equal(wRec.discord.botPosts()[2].message_reference?.message_id, wRec.discord.botPosts()[1].id);
+
+  // 1b. Same-ID in-place recovery where title stays "Provider retry" and only status becomes "completed"
+  wRec.tick(30_000);
+  const retryItem2 = {
+    id: "retry-same-2", type: "error", title: "Provider retry", status: "running", runId: runRec.runId,
+    createdAt: new Date(wRec.now()).toISOString(), updatedAt: new Date(wRec.now()).toISOString(),
+    failure: { class: "capacity" }, retry: { attempt: 1, maxAttempts: 3 },
+  };
+  thRec.turnItems.push(retryItem2);
+  await wRec.step();
+  assert.equal(wRec.discord.botPosts().length, 4);
+  wRec.tick(20_000);
+  retryItem2.status = "completed";
+  retryItem2.updatedAt = new Date(wRec.now()).toISOString();
+  await wRec.step();
+  assert.equal(wRec.discord.botPosts().length, 5);
+  assert.equal(wRec.discord.botPosts()[4].content, "✅ Codex: the provider recovered.");
+  assert.equal(wRec.discord.botPosts()[4].message_reference?.message_id, wRec.discord.botPosts()[3].id);
+
+  // 2a. Same-ID in-place terminal failure: initial attempt 1 (capacity) -> terminal item attempt 3 (rate_limit) on fail
+  const wFail = world();
+  await wFail.bot.accept(wFail.discord.userSays("in-place terminal failure"));
+  await wFail.step();
+  const tidFail = wFail.thread();
+  const thFail = wFail.t3.threads.get(tidFail)!;
+  const runFail = wFail.lastRun();
+  const failItem = {
+    id: "retry-fail-same", type: "error", title: "Provider retry", status: "running", runId: runFail.runId,
+    createdAt: new Date(wFail.now()).toISOString(), updatedAt: new Date(wFail.now()).toISOString(),
+    failure: { class: "capacity", message: "Selected model is at capacity" },
+    retry: { attempt: 1, maxAttempts: 5 },
+  };
+  thFail.turnItems.push(failItem);
+  await wFail.step();
+  assert.equal(wFail.discord.botPosts().length, 1);
+  assert.equal(wFail.discord.botPosts()[0].content, "⚠️ Codex: the provider is retrying (model at capacity, attempt 1 of 5).");
+
+  // Mutate the SAME item in place to terminal error (title changed, status failed, attempt 3, new final reason)
+  wFail.tick(2 * MIN);
+  failItem.title = "Provider error";
+  failItem.status = "failed";
+  failItem.failure = { class: "rate_limit", message: "HTTP 429 Too Many Requests (req_final999)" };
+  failItem.retry = { attempt: 3, maxAttempts: 5 };
+  failItem.updatedAt = new Date(wFail.now()).toISOString();
+  wFail.t3.fail(tidFail, runFail.runId);
+  await wFail.step();
+  await wFail.step();
+  assert.equal(wFail.discord.botPosts().length, 2, "retry line + one combined ❌ failure message");
+  assert.equal(
+    wFail.discord.botPosts()[1].content,
+    "❌ Codex's turn failed: rate limited after 3 attempts — no tools ran, nothing was changed; resend or hand off. Newer messages for Codex wait behind it until a person resolves it.",
+  );
+  assert.equal(wFail.discord.botPosts()[1].message_reference?.message_id, wFail.discord.botPosts()[0].id);
+  assertNoLeaks(wFail.discord.botPosts()[1].content);
+
+  // 2b. Same-ID item flips to status "failed" (attempt 3) one step BEFORE run.status flips to "failed"
+  const wRace = world();
+  await wRace.bot.accept(wRace.discord.userSays("in-place terminal race"));
+  await wRace.step();
+  const tidRace = wRace.thread();
+  const thRace = wRace.t3.threads.get(tidRace)!;
+  const runRace = wRace.lastRun();
+  const raceItem = {
+    id: "retry-race-same", type: "error", title: "Provider retry", status: "running", runId: runRace.runId,
+    createdAt: new Date(wRace.now()).toISOString(), updatedAt: new Date(wRace.now()).toISOString(),
+    failure: { class: "capacity" }, retry: { attempt: 1, maxAttempts: 3 },
+  };
+  thRace.turnItems.push(raceItem);
+  await wRace.step();
+  assert.equal(wRace.discord.botPosts().length, 1);
+
+  // Item flips to failed with attempt 3 while run is still "running" -> must NOT emit premature "✅ retry wait is over"
+  wRace.tick(60_000);
+  raceItem.title = "Provider error";
+  raceItem.status = "failed";
+  raceItem.retry = { attempt: 3, maxAttempts: 3 };
+  raceItem.updatedAt = new Date(wRace.now()).toISOString();
+  await wRace.step();
+  assert.equal(wRace.discord.botPosts().length, 1, "waits for run to reach terminal status instead of posting premature ✅");
+
+  // Next tick: run flips to failed -> emits ONE combined ❌ with final attempt 3
+  wRace.t3.fail(tidRace, runRace.runId);
+  await wRace.step();
+  await wRace.step();
+  assert.equal(wRace.discord.botPosts().length, 2);
+  assert.equal(
+    wRace.discord.botPosts()[1].content,
+    "❌ Codex's turn failed: model at capacity after 3 attempts — no tools ran, nothing was changed; resend or hand off. Newer messages for Codex wait behind it until a person resolves it.",
+  );
 });

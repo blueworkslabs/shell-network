@@ -43,10 +43,13 @@ export interface BlockingApprovalDetail extends BlockingPendingRequest {
 export const DEFAULT_LIMITS_MS: StuckLimits = { resolved: 5 * 60_000, cancelled: 5 * 60_000, prepared: 2 * 60_000, "send-failed": 5 * 60_000, sent: 30 * 60_000, held: 5 * 60_000, escalated: 0 };
 // Blocking approval / user-input alert threshold: strictly within 1–2 min even with polling intervals (#108).
 export const DEFAULT_PENDING_REQUEST_ALERT_MS = 90_000;
+// Silent live turn alert threshold: 5 min with no open item and no blocking request (#115).
+export const DEFAULT_SILENT_TURN_ALERT_MS = 5 * 60_000;
 export const DEFAULT_T3_APP_LABEL = "the t3 app";
 
 const LIVE_RUN_STATUSES = new Set(["preparing", "starting", "running", "waiting"]);
 const TERMINAL_STATUSES = new Set(["completed", "failed", "cancelled", "interrupted", "rolled_back"]);
+const OPEN_ITEM_STATUSES = new Set(["running", "pending", "in_progress"]);
 const BLOCKING_KINDS = new Set<BlockingRequestKind>(["command", "file-read", "file-change", "mcp-elicitation", "permission", "user_input"]);
 const NONBLOCKING_CARD_TYPES = new Set(["secret_request", "link_request", "feedback_request"]);
 
@@ -183,6 +186,192 @@ export function pendingRequestClearText(kind: BlockingRequestKind, runStatus: st
 export function pendingRequestStatusLine(kind: BlockingRequestKind, ageMs: number, t3AppLabel: string = DEFAULT_T3_APP_LABEL): string {
   const mins = Math.max(0, Math.floor(ageMs / 60_000));
   return `waiting on ${REQUEST_KIND_LABELS[kind]} (${mins} min; answer in ${t3AppLabel})`;
+}
+
+// ---- Provider retries and silent turns (#115) ----
+export interface ProviderFailureInfo {
+  class?: string | null;
+  message?: string | null;
+  code?: string | null;
+  retryable?: boolean | null;
+}
+export interface ProviderRetryEpisode {
+  runId: string;
+  episodeKey: string;
+  status: "retrying" | "recovered";
+  reason: string | null;
+  attempt: number | null;
+  maxAttempts: number | null;
+}
+export interface SilentTurnFinding {
+  runId: string;
+  lastActivityMs: number;
+  silentMs: number;
+}
+
+const KNOWN_REASON_PATTERNS: readonly [RegExp, string][] = [
+  [/\bat\s+capacity\b|\boverloaded\b|\bcapacity\b/i, "model at capacity"],
+  [/\brate[\s_-]?limit|\btoo\s+many\s+requests\b|\b429\b/i, "rate limited"],
+  [/\bquota\b|\busage\s+limit\b|\bbilling\b/i, "usage limit reached"],
+  [/\btimed?\s*out\b|\bdeadline\b/i, "provider timed out"],
+  [/\bstream\s+disconnected\b|\bconnection\s+reset\b|\beconnreset\b|\bnetwork\b|\bsocket\b|\bdisconnected\b|\btransport\b/i, "stream disconnected"],
+  [/\bservice\s+unavailable\b|\bbad\s+gateway\b|\binternal\s+server\s+error\b|\bserver\s+error\b|\bunavailable\b|\b50[0234]\b/i, "provider server error"],
+];
+const SAFE_REASON_WORD = /^[a-z][a-z0-9_-]{1,28}$/i;
+const UNSAFE_ID_LIKE = /^req[_-]|^id[_-]|[0-9a-f]{8,}|\d{4,}/i;
+
+// Map a provider failure object to a short, safe reason without ever echoing raw provider text or request ids (#115).
+export function mapProviderReason(failure: ProviderFailureInfo | null | undefined): string | null {
+  if (!failure || typeof failure !== "object") return null;
+  const msg = typeof failure.message === "string" ? failure.message : "";
+  for (const [re, label] of KNOWN_REASON_PATTERNS) {
+    if (msg && re.test(msg)) return label;
+  }
+  for (const raw of [failure.class, failure.code]) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    for (const [re, label] of KNOWN_REASON_PATTERNS) {
+      if (re.test(trimmed)) return label;
+    }
+    if (SAFE_REASON_WORD.test(trimmed) && !UNSAFE_ID_LIKE.test(trimmed)) {
+      return trimmed.toLowerCase().replace(/[_-]+/g, " ");
+    }
+  }
+  return null;
+}
+
+const parseIsoMs = (v: unknown): number | null => {
+  if (typeof v !== "string" || !v) return null;
+  const ms = Date.parse(v);
+  return Number.isFinite(ms) ? ms : null;
+};
+
+// Inspect t3 projection.turnItems for "Provider retry" / "Provider recovered" items on one run (#115).
+// Groups consecutive retries until "Provider recovered" into a single episode keyed by the first retry item.
+export function findProviderRetryState(
+  projection: Projection | null | undefined,
+  targetRunId: string | null | undefined,
+): ProviderRetryEpisode | null {
+  if (!projection || !targetRunId || !Array.isArray(projection.turnItems)) return null;
+  const events: { idx: number; ts: number | null; kind: "retry" | "recovered"; item: ProjectionTurnItem }[] = [];
+  for (let idx = 0; idx < projection.turnItems.length; idx++) {
+    const item = projection.turnItems[idx];
+    if (!item || item.runId !== targetRunId || item.type !== "error") continue;
+    const title = typeof item.title === "string" ? item.title.trim().toLowerCase() : "";
+    if (title !== "provider retry" && title !== "provider recovered") continue;
+    events.push({
+      idx,
+      ts: parseIsoMs(item.createdAt) ?? parseIsoMs(item.updatedAt),
+      kind: title === "provider retry" ? "retry" : "recovered",
+      item,
+    });
+  }
+  if (!events.length) return null;
+  events.sort((a, b) => {
+    if (a.ts !== null && b.ts !== null && a.ts !== b.ts) return a.ts - b.ts;
+    return a.idx - b.idx;
+  });
+  let current = null as ProviderRetryEpisode | null;
+  let episodeNum = 0;
+  for (const ev of events) {
+    if (ev.kind === "retry") {
+      if (!current || current.status === "recovered") {
+        episodeNum++;
+        const attempt = typeof ev.item.retry?.attempt === "number" && Number.isInteger(ev.item.retry.attempt) && ev.item.retry.attempt > 0 ? ev.item.retry.attempt : null;
+        const maxAttempts = typeof ev.item.retry?.maxAttempts === "number" && Number.isInteger(ev.item.retry.maxAttempts) && ev.item.retry.maxAttempts > 0 ? ev.item.retry.maxAttempts : null;
+        const stableId = typeof ev.item.id === "string" && ev.item.id ? ev.item.id
+          : typeof ev.item.createdAt === "string" && ev.item.createdAt ? ev.item.createdAt
+          : `ep${episodeNum}`;
+        current = {
+          runId: targetRunId,
+          episodeKey: `${targetRunId}:${stableId}`,
+          status: "retrying",
+          reason: mapProviderReason(ev.item.failure),
+          attempt,
+          maxAttempts,
+        };
+      }
+    } else if (current && current.status === "retrying") {
+      current.status = "recovered";
+    }
+  }
+  return current;
+}
+
+export function providerRetryAlertText(
+  info: Pick<ProviderRetryEpisode, "reason" | "attempt" | "maxAttempts">,
+  label: string,
+): string {
+  const parts: string[] = [];
+  if (info.reason) parts.push(info.reason);
+  if (info.attempt !== null) {
+    parts.push(info.maxAttempts !== null ? `attempt ${info.attempt} of ${info.maxAttempts}` : `attempt ${info.attempt}`);
+  }
+  return parts.length
+    ? `⚠️ ${label}: the provider is retrying (${parts.join(", ")}).`
+    : `⚠️ ${label}: the provider is retrying.`;
+}
+
+export function providerRetryClearText(
+  outcome: "recovered" | "ended",
+  runStatus: string | null | undefined,
+  label: string,
+): string {
+  if (outcome === "recovered") return `✅ ${label}: the provider recovered.`;
+  if (runStatus === "completed") return `✅ ${label}: the provider retry wait is over; the turn finished.`;
+  if (runStatus && TERMINAL_STATUSES.has(runStatus)) return `✅ ${label}: the turn ended (${runStatus}).`;
+  return `✅ ${label}: the provider retry wait is over.`;
+}
+
+// Detect a live sent turn with no open turn items, no pending blocking request, and no activity for >= limitMs (#115).
+export function findSilentTurn(
+  projection: Projection | null | undefined,
+  targetRunId: string | null | undefined,
+  nowMs: number,
+  { limitMs = DEFAULT_SILENT_TURN_ALERT_MS, fallbackStartMs = null }: { limitMs?: number; fallbackStartMs?: number | null } = {},
+): SilentTurnFinding | null {
+  if (!projection || !targetRunId || !Array.isArray(projection.runs)) return null;
+  const run = projection.runs.find((r) => r?.id === targetRunId);
+  if (!run || !LIVE_RUN_STATUSES.has(run.status)) return null;
+  if (findBlockingRequest(projection, targetRunId) !== null) return null;
+
+  let maxItemMs: number | null = null;
+  for (const item of projection.turnItems ?? []) {
+    if (!item || item.runId !== targetRunId) continue;
+    if (typeof item.status === "string" && OPEN_ITEM_STATUSES.has(item.status)) return null;
+    const ts = parseIsoMs(item.updatedAt) ?? parseIsoMs(item.createdAt);
+    if (ts !== null && (maxItemMs === null || ts > maxItemMs)) maxItemMs = ts;
+  }
+  const lastActivityMs = maxItemMs
+    ?? parseIsoMs(run.startedAt)
+    ?? parseIsoMs(run.requestedAt)
+    ?? (typeof fallbackStartMs === "number" && Number.isFinite(fallbackStartMs) ? fallbackStartMs : null);
+  if (lastActivityMs === null) return null;
+  const silentMs = Math.max(0, nowMs - lastActivityMs);
+  if (!(silentMs >= limitMs)) return null;
+  return { runId: targetRunId, lastActivityMs, silentMs };
+}
+
+export function silentTurnAlertText(
+  finding: Pick<SilentTurnFinding, "silentMs">,
+  label: string,
+  { reason = null, retryAtMs = null }: { reason?: string | null; retryAtMs?: number | null } = {},
+): string {
+  const mins = Math.max(1, Math.round(finding.silentMs / 60_000));
+  const retryTime = typeof retryAtMs === "number" && Number.isFinite(retryAtMs)
+    ? `${new Date(retryAtMs).toISOString().slice(11, 16)} UTC`
+    : null;
+  if (reason && retryTime) return `⚠️ ${label} has been silent for ${mins} min: ${reason}, retrying at ${retryTime}.`;
+  if (reason) return `⚠️ ${label} has been silent for ${mins} min: ${reason} (retrying).`;
+  if (retryTime) return `⚠️ ${label} has been silent for ${mins} min: retrying at ${retryTime}.`;
+  return `⚠️ ${label} has been silent for ${mins} min with nothing running.`;
+}
+
+export function silentTurnClearText(runStatus: string | null | undefined, label: string): string {
+  if (runStatus === "completed") return `✅ ${label}: the silent turn finished.`;
+  if (runStatus && TERMINAL_STATUSES.has(runStatus)) return `✅ ${label}: the silent turn ended (${runStatus}).`;
+  return `✅ ${label} is moving again.`;
 }
 
 export function stuckAlerts(batches: StuckBatch[], now: number, limits: StuckLimits = DEFAULT_LIMITS_MS, label?: string, opts?: StuckAlertsOptions): StuckAlert[] {

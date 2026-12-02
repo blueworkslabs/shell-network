@@ -29,10 +29,13 @@ import { attachmentLines, attachmentNames, readStaged, removeSaved, removeStaged
 import { handoffInput, type ScheduleHandoff } from "./schedule-handoff.ts";
 import { errText } from "./log.ts";
 import {
-  DEFAULT_LIMITS_MS, DEFAULT_PENDING_REQUEST_ALERT_MS, DEFAULT_T3_APP_LABEL, REQUEST_KIND_LABELS,
-  clearText, findBlockingApproval, findBlockingRequest, pendingRequestAlertText, pendingRequestClearText, pendingRequestStatusLine, stuckAlerts,
+  DEFAULT_LIMITS_MS, DEFAULT_PENDING_REQUEST_ALERT_MS, DEFAULT_SILENT_TURN_ALERT_MS, DEFAULT_T3_APP_LABEL, REQUEST_KIND_LABELS,
+  clearText, findBlockingApproval, findBlockingRequest, findProviderRetryState, findSilentTurn,
+  pendingRequestAlertText, pendingRequestClearText, pendingRequestStatusLine,
+  providerRetryAlertText, providerRetryClearText, silentTurnAlertText, silentTurnClearText, stuckAlerts,
   type BlockingApprovalDetail, type StuckLimits,
 } from "./stuck.ts";
+import { extractNativeThreadId, isCodexProvider, lookupCodexRetry as defaultLookupCodexRetry, type CodexRetryInfo, type LookupCodexRetryArgs } from "./codexlog.ts";
 import { MAX_INTERACTION_CONTENT } from "./discord.ts";
 import type { ApprovalConfirmResult, ApprovalInspectResult } from "./commands.ts";
 import type { SilentFeedback } from "./bots.ts";
@@ -82,6 +85,8 @@ export interface BotOptions {
   typingEveryMs?: number; session?: () => unknown; backfillEveryMs?: number; searchPagesPerStep?: number; stuckLimits?: StuckLimits;
   // Blocking t3 approval/input alert threshold and app location label (#108)
   pendingRequestAlertMs?: number; t3AppLabel?: string;
+  // Silent live turn alert threshold and optional Codex log lookup for hidden first-retry reasons (#115)
+  silentTurnAlertMs?: number; codexLogPath?: string; lookupCodexRetry?: (args: LookupCodexRetryArgs) => CodexRetryInfo | null;
   // Bot-to-bot: other crew bots this bot takes mentions from, the bot-to-bot exchange cap (0 = off) and the unread header
   allowedBots?: { id: string; name: string; talkOnly?: boolean }[]; exchangeCap?: number; headerMaxMessages?: number; headerMaxChars?: number;
   // Visible feedback on deliberate NO_REPLY to a person's direct mention when nothing was posted (#82): note (default), reaction, or off
@@ -289,6 +294,7 @@ const snowflakeAt = (ms: number): bigint => (BigInt(Math.max(0, Math.floor(ms)) 
 export function makeBot({ name, conversationKey, channelId, channelName, threadLabel, botUserId, botRoleId = null, allowedAuthors, projectId, modelSelection, buffer, t3, discord, log, now = () => Date.now(),
   typingEveryMs = 8000, session = () => "offline-test", backfillEveryMs = 60_000, searchPagesPerStep = 20, stuckLimits = DEFAULT_LIMITS_MS,
   pendingRequestAlertMs = DEFAULT_PENDING_REQUEST_ALERT_MS, t3AppLabel = DEFAULT_T3_APP_LABEL,
+  silentTurnAlertMs = DEFAULT_SILENT_TURN_ALERT_MS, codexLogPath, lookupCodexRetry = defaultLookupCodexRetry,
   allowedBots = [], exchangeCap = 2, silentFeedback = "note", headerMaxMessages = 20, headerMaxChars = 4000, attachmentsDir, inboxDir, fetchFile, approvalOwnerId = null, dm = false, threadContext, activeThreads, notesRoot, startedAt, version = null }: BotOptions) {
   const K = (k: string) => `${conversationKey}:${k}`;
   if (!Array.isArray(allowedAuthors) || !allowedAuthors.length || !allowedAuthors.every((a: unknown) => typeof a === "string" && /^\d+$/.test(a))) {
@@ -1152,7 +1158,7 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
   // If a previously closed Discord thread is later unarchived and mentioned again, start a fresh session cleanly.
   function reopen(): void {
     const dropped = buffer.atomically(() => {
-      for (const k of ["threadClosing", "threadClosed", "threadIntro", "threadTitle", "watermark", "headerSince", "reset", "stop", "closeJobs", "resetAlert", "threadAlert"]) {
+      for (const k of ["threadClosing", "threadClosed", "threadIntro", "threadTitle", "watermark", "headerSince", "reset", "stop", "closeJobs", "resetAlert", "threadAlert", "pendingReqAlert", "providerRetryAlert", "silentTurnAlert"]) {
         buffer.kvDelete(K(k));
       }
       return buffer.purgeClosedConversation(conversationKey);
@@ -1408,6 +1414,8 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
     return true;
   }
   let verifiedPendingReqSeq: number | null = null;
+  let verifiedProviderRetrySeq: number | null = null;
+  let verifiedSilentTurnSeq: number | null = null;
   async function staleAlert(h: OutboxRow): Promise<boolean> {
     const [kind, a, b] = h.key.split(":");
     if (kind === "alert") {
@@ -1466,6 +1474,79 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
         savePendingReqState({ seq: st.seq, active: null, batchPause });
       });
       log.emit("bridge.pending_request_alert_withdrawn", { bot: name, key: h.key, kind: prev.kind, requestId: prev.requestId, runId: prev.runId });
+      return true;
+    }
+    if (kind === "pretry") {
+      const seq = Number(a);
+      const st = providerRetryState();
+      if (!st.active || st.active.seq !== seq) {
+        buffer.outboxDrop(h.id);
+        log.emit("bridge.provider_retry_withdrawn", { bot: name, key: h.key });
+        return true;
+      }
+      if (verifiedProviderRetrySeq === seq) return false;
+      const bound = buffer.kvGet(K("threadId"));
+      let projection: Projection | null = null;
+      if (bound) {
+        try { projection = await t3.projection(bound); } catch (e) { log.emit("bridge.projection_unavailable", { bot: name, error: errText(e) }); }
+      }
+      if (bound && !projection) {
+        buffer.atomically(() => {
+          if (buffer.outboxDrop(h.id) && st.active?.seq === seq) saveProviderRetryState({ seq: st.seq, active: null });
+        });
+        log.emit("bridge.provider_retry_withdrawn", { bot: name, key: h.key, reason: "projection unavailable" });
+        return true;
+      }
+      const open = buffer.openBatches(conversationKey)[0] ?? null;
+      const liveRun = bound && open?.status === "sent"
+        ? projection?.runs?.find((r) => r?.id === st.active!.runId && !TERMINAL.has(r.status) && r.status !== "queued") ?? null
+        : null;
+      const found = liveRun ? findProviderRetryState(projection, liveRun.id) : null;
+      if (liveRun && found?.status === "retrying" && found.episodeKey === st.active.episodeKey) {
+        verifiedProviderRetrySeq = seq;
+        return false;
+      }
+      const prev = st.active;
+      buffer.atomically(() => {
+        if (buffer.outboxDrop(h.id) && st.active?.seq === seq) saveProviderRetryState({ seq: st.seq, active: null });
+      });
+      log.emit("bridge.provider_retry_withdrawn", { bot: name, key: h.key, runId: prev.runId });
+      return true;
+    }
+    if (kind === "silentturn") {
+      const seq = Number(a);
+      const st = silentTurnState();
+      if (!st.active || st.active.seq !== seq) {
+        buffer.outboxDrop(h.id);
+        log.emit("bridge.silent_turn_withdrawn", { bot: name, key: h.key });
+        return true;
+      }
+      if (verifiedSilentTurnSeq === seq) return false;
+      const bound = buffer.kvGet(K("threadId"));
+      let projection: Projection | null = null;
+      if (bound) {
+        try { projection = await t3.projection(bound); } catch (e) { log.emit("bridge.projection_unavailable", { bot: name, error: errText(e) }); }
+      }
+      if (bound && !projection) {
+        buffer.atomically(() => {
+          if (buffer.outboxDrop(h.id) && st.active?.seq === seq) saveSilentTurnState({ seq: st.seq, active: null });
+        });
+        log.emit("bridge.silent_turn_withdrawn", { bot: name, key: h.key, reason: "projection unavailable" });
+        return true;
+      }
+      const open = buffer.openBatches(conversationKey)[0] ?? null;
+      const found = bound && open?.status === "sent"
+        ? findSilentTurn(projection, st.active.runId, now(), { limitMs: silentTurnAlertMs, fallbackStartMs: open.status_since })
+        : null;
+      if (found && found.runId === st.active.runId && found.lastActivityMs === st.active.lastActivityMs) {
+        verifiedSilentTurnSeq = seq;
+        return false;
+      }
+      const prev = st.active;
+      buffer.atomically(() => {
+        if (buffer.outboxDrop(h.id) && st.active?.seq === seq) saveSilentTurnState({ seq: st.seq, active: null });
+      });
+      log.emit("bridge.silent_turn_withdrawn", { bot: name, key: h.key, runId: prev.runId });
       return true;
     }
     return false;
@@ -1583,7 +1664,7 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
       // only this part is settled, as skipped: the reply or relay is done once all its parts are (the others still post)
       if (kind === "reply") buffer.recordReplyPart(Number(a), Number(b), parts, `refused:${h.id}`);
       else if (kind === "relay") buffer.recordRelayPart(Number(a), Number(b), parts, `refused:${h.id}`);
-      if (!["notice", "alert", "clear", "talert", "tclear", "refused", "ralert", "rclear", "silent", "sreact"].includes(kind)) {
+      if (!["notice", "alert", "clear", "talert", "tclear", "refused", "ralert", "rclear", "silent", "sreact", "preq", "pclear", "pretry", "pretryclear", "silentturn", "silentclear"].includes(kind)) {
         buffer.enqueue(conversationKey, { key: `refused:${h.id}`, nonce: `f${h.id}`,
           content: kind === "edit" ? `⚠️ ${name} could not update one of its messages here: Discord refused the edit. It was skipped so later messages can go out.`
             : `⚠️ ${name} could not post one message here: Discord refused it (for example a missing permission or a file type that isn't allowed). It was skipped so later messages can go out.` });
@@ -1907,6 +1988,213 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
 
     return { active: active !== null, queued };
   }
+  type ProviderRetryActive = { seq: number; runId: string; episodeKey: string };
+  type ProviderRetryAlertState = { seq: number; active: ProviderRetryActive | null };
+  const providerRetryState = (): ProviderRetryAlertState =>
+    JSON.parse(buffer.kvGet(K("providerRetryAlert")) ?? '{"seq":0,"active":null}') as ProviderRetryAlertState;
+  const saveProviderRetryState = (v: ProviderRetryAlertState) => buffer.kvSet(K("providerRetryAlert"), JSON.stringify(v));
+
+  type SilentTurnActive = { seq: number; runId: string; lastActivityMs: number };
+  type SilentTurnAlertState = { seq: number; active: SilentTurnActive | null };
+  const silentTurnState = (): SilentTurnAlertState =>
+    JSON.parse(buffer.kvGet(K("silentTurnAlert")) ?? '{"seq":0,"active":null}') as SilentTurnAlertState;
+  const saveSilentTurnState = (v: SilentTurnAlertState) => buffer.kvSet(K("silentTurnAlert"), JSON.stringify(v));
+
+  // Surface t3 "Provider retry" / "Provider recovered" items in the channel once per episode (#115).
+  function reconcileProviderRetry({ projection, read, targetRunId, batch }: {
+    projection: Projection | null; read: ThreadRead; targetRunId: string | null; batch: BatchRow | null;
+  }): { active: boolean; queued: boolean } {
+    const st = providerRetryState();
+    const runStatusOf = (runId: string): string | null =>
+      projection?.runs?.find((r) => r.id === runId)?.status
+      ?? (read.recentRuns ?? []).find((r) => r.runId === runId)?.status
+      ?? null;
+    let queued = false;
+    if (!projection || !Array.isArray(projection.runs)) {
+      const act = st.active;
+      const rs = act ? runStatusOf(act.runId) : null;
+      if (act && rs && TERMINAL.has(rs)) {
+        buffer.atomically(() => {
+          const alertEntry = buffer.outboxEntry(conversationKey, `pretry:${act.seq}`);
+          if (alertEntry?.state === "pending" && buffer.outboxDrop(alertEntry.id)) {
+            log.emit("bridge.provider_retry_withdrawn", { bot: name, runId: act.runId });
+          } else {
+            buffer.enqueue(conversationKey, {
+              key: `pretryclear:${act.seq}`, nonce: `prc${act.seq}`,
+              content: providerRetryClearText("ended", rs, name),
+              replyTo: refTo(alertEntry),
+            });
+            queued = true;
+            log.emit("bridge.provider_retry_cleared", { bot: name, runId: act.runId, outcome: "ended", runStatus: rs });
+          }
+          saveProviderRetryState({ seq: st.seq, active: null });
+        });
+        return { active: false, queued };
+      }
+      return { active: st.active !== null, queued: false };
+    }
+
+    let active = st.active;
+    let seq = st.seq;
+    let changed = false;
+    const liveRun = targetRunId && batch && batch.status === "sent"
+      ? projection.runs.find((r) => r?.id === targetRunId && !TERMINAL.has(r.status) && r.status !== "queued") ?? null
+      : null;
+    const found = liveRun ? findProviderRetryState(projection, liveRun.id) : null;
+
+    buffer.atomically(() => {
+      if (active) {
+        const prev = active;
+        const prevState = findProviderRetryState(projection, prev.runId);
+        const rs = runStatusOf(prev.runId);
+        const stillSameEpisode = Boolean(
+          liveRun && liveRun.id === prev.runId
+          && prevState?.status === "retrying" && prevState.episodeKey === prev.episodeKey
+          && (!rs || !TERMINAL.has(rs)),
+        );
+        if (!stillSameEpisode) {
+          const outcome: "recovered" | "ended" = rs && TERMINAL.has(rs) && rs !== "completed"
+            ? "ended"
+            : prevState?.status === "recovered" || (prevState?.status === "retrying" && prevState.episodeKey !== prev.episodeKey)
+              ? "recovered" : "ended";
+          const alertEntry = buffer.outboxEntry(conversationKey, `pretry:${prev.seq}`);
+          if (alertEntry?.state === "pending" && buffer.outboxDrop(alertEntry.id)) {
+            log.emit("bridge.provider_retry_withdrawn", { bot: name, runId: prev.runId });
+          } else {
+            buffer.enqueue(conversationKey, {
+              key: `pretryclear:${prev.seq}`, nonce: `prc${prev.seq}`,
+              content: providerRetryClearText(outcome, rs, name),
+              replyTo: refTo(alertEntry),
+            });
+            queued = true;
+            log.emit("bridge.provider_retry_cleared", { bot: name, runId: prev.runId, outcome, runStatus: rs });
+          }
+          active = null;
+          changed = true;
+        }
+      }
+      if (!active && liveRun && found?.status === "retrying") {
+        seq += 1;
+        active = { seq, runId: liveRun.id, episodeKey: found.episodeKey };
+        verifiedProviderRetrySeq = seq;
+        buffer.enqueue(conversationKey, {
+          key: `pretry:${seq}`, nonce: `pr${seq}`,
+          content: providerRetryAlertText(found, name),
+        });
+        queued = true;
+        changed = true;
+        log.emit("bridge.provider_retry_alert", { bot: name, runId: liveRun.id, reason: found.reason, attempt: found.attempt, maxAttempts: found.maxAttempts });
+      }
+      if (changed) saveProviderRetryState({ seq, active });
+    });
+    return { active: active !== null, queued };
+  }
+
+  // Alert once when a live sent turn is silent for >= silentTurnAlertMs with no open item and no blocking request (#115).
+  function reconcileSilentTurn({ projection, read, targetRunId, batch }: {
+    projection: Projection | null; read: ThreadRead; targetRunId: string | null; batch: BatchRow | null;
+  }): { active: boolean; queued: boolean } {
+    const st = silentTurnState();
+    const runStatusOf = (runId: string): string | null =>
+      projection?.runs?.find((r) => r.id === runId)?.status
+      ?? (read.recentRuns ?? []).find((r) => r.runId === runId)?.status
+      ?? null;
+    let queued = false;
+    if (!projection || !Array.isArray(projection.runs)) {
+      const act = st.active;
+      const rs = act ? runStatusOf(act.runId) : null;
+      if (act && rs && TERMINAL.has(rs)) {
+        buffer.atomically(() => {
+          const alertEntry = buffer.outboxEntry(conversationKey, `silentturn:${act.seq}`);
+          if (alertEntry?.state === "pending" && buffer.outboxDrop(alertEntry.id)) {
+            log.emit("bridge.silent_turn_withdrawn", { bot: name, runId: act.runId });
+          } else {
+            buffer.enqueue(conversationKey, {
+              key: `silentclear:${act.seq}`, nonce: `stc${act.seq}`,
+              content: silentTurnClearText(rs, name),
+              replyTo: refTo(alertEntry),
+            });
+            queued = true;
+            log.emit("bridge.silent_turn_cleared", { bot: name, runId: act.runId, runStatus: rs });
+          }
+          saveSilentTurnState({ seq: st.seq, active: null });
+        });
+        return { active: false, queued };
+      }
+      return { active: st.active !== null, queued: false };
+    }
+
+    let active = st.active;
+    let seq = st.seq;
+    let changed = false;
+    const found = batch && batch.status === "sent" && targetRunId
+      ? findSilentTurn(projection, targetRunId, now(), { limitMs: silentTurnAlertMs, fallbackStartMs: batch.status_since })
+      : null;
+
+    // Look up Codex's local log strictly once, only when a new silence alert is actually about to fire.
+    let newAlertText: string | null = null;
+    let newReason: string | null = null;
+    let newRetryAtMs: number | null = null;
+    const willFire = Boolean(found && (!active || active.runId !== found.runId || active.lastActivityMs !== found.lastActivityMs));
+    if (willFire && found) {
+      const codex = isCodexProvider(projection, found.runId, modelSelection);
+      let info: CodexRetryInfo | null = null;
+      if (codex && codexLogPath) {
+        try {
+          info = lookupCodexRetry({
+            logPath: codexLogPath,
+            nativeThreadId: extractNativeThreadId(projection, found.runId),
+            windowStartMs: found.lastActivityMs,
+            windowEndMs: now(),
+          });
+        } catch {
+          info = null;
+        }
+      }
+      newReason = info?.reason ?? null;
+      newRetryAtMs = info?.retryAtMs ?? null;
+      newAlertText = silentTurnAlertText(found, name, { reason: newReason, retryAtMs: newRetryAtMs });
+    }
+
+    buffer.atomically(() => {
+      if (active) {
+        const prev = active;
+        const stillSameSilence = Boolean(found && found.runId === prev.runId && found.lastActivityMs === prev.lastActivityMs);
+        if (!stillSameSilence) {
+          const rs = runStatusOf(prev.runId);
+          const alertEntry = buffer.outboxEntry(conversationKey, `silentturn:${prev.seq}`);
+          if (alertEntry?.state === "pending" && buffer.outboxDrop(alertEntry.id)) {
+            log.emit("bridge.silent_turn_withdrawn", { bot: name, runId: prev.runId });
+          } else {
+            buffer.enqueue(conversationKey, {
+              key: `silentclear:${prev.seq}`, nonce: `stc${prev.seq}`,
+              content: silentTurnClearText(rs, name),
+              replyTo: refTo(alertEntry),
+            });
+            queued = true;
+            log.emit("bridge.silent_turn_cleared", { bot: name, runId: prev.runId, runStatus: rs });
+          }
+          active = null;
+          changed = true;
+        }
+      }
+      if (!active && found && newAlertText) {
+        seq += 1;
+        active = { seq, runId: found.runId, lastActivityMs: found.lastActivityMs };
+        verifiedSilentTurnSeq = seq;
+        buffer.enqueue(conversationKey, {
+          key: `silentturn:${seq}`, nonce: `st${seq}`,
+          content: newAlertText,
+        });
+        queued = true;
+        changed = true;
+        log.emit("bridge.silent_turn_alert", { bot: name, runId: found.runId, silentMs: found.silentMs, reason: newReason, retryAtMs: newRetryAtMs });
+      }
+      if (changed) saveSilentTurnState({ seq, active });
+    });
+    return { active: active !== null, queued };
+  }
+
   const refTo = (e: OutboxRow | undefined): string | null => (e && e.state !== "dropped" ? (e.channel_message_id ?? `outbox:${e.id}`) : null);
   function alertsPass(): void {
     resetAlertPass();
@@ -2195,7 +2483,7 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
     const bound = buffer.kvGet(K("threadId"));
     if (!bound) {
       const dropped = buffer.atomically(() => {
-        for (const k of ["watermark", "headerSince", "threadTitle", "reset", "stop", "closeJobs", "resetAlert", "threadAlert", "pendingReqAlert"]) buffer.kvDelete(K(k));
+        for (const k of ["watermark", "headerSince", "threadTitle", "reset", "stop", "closeJobs", "resetAlert", "threadAlert", "pendingReqAlert", "providerRetryAlert", "silentTurnAlert"]) buffer.kvDelete(K(k));
         for (const r of buffer.kvWithPrefix(APPROVAL_CONFIRM_PREFIX)) buffer.kvDelete(r.key);
         buffer.kvSet(K("threadClosed"), "1");
         return buffer.purgeClosedConversation(conversationKey);
@@ -2275,7 +2563,7 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
       if (!list.some((a) => a.threadId === bound)) list.push({ threadId: bound, title: title ?? null, resetMessageId: "thread-close" });
       buffer.kvSet(K("archived"), JSON.stringify(list));
       buffer.kvDelete(K("threadId"));
-      for (const k of ["watermark", "headerSince", "threadTitle", "reset", "stop", "closeJobs", "resetAlert", "threadAlert", "pendingReqAlert"]) buffer.kvDelete(K(k));
+      for (const k of ["watermark", "headerSince", "threadTitle", "reset", "stop", "closeJobs", "resetAlert", "threadAlert", "pendingReqAlert", "providerRetryAlert", "silentTurnAlert"]) buffer.kvDelete(K(k));
       for (const r of buffer.kvWithPrefix(APPROVAL_CONFIRM_PREFIX)) buffer.kvDelete(r.key);
       buffer.kvSet(K("threadClosed"), "1");
       return buffer.purgeClosedConversation(conversationKey);
@@ -2291,6 +2579,8 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
   async function step(): Promise<StepResult> {
     if (buffer.kvGet(K("threadClosing")) === "1") return closeStep();
     verifiedPendingReqSeq = null;
+    verifiedProviderRetrySeq = null;
+    verifiedSilentTurnSeq = null;
     // The outbox head first: whatever an earlier step left unsettled is settled before this bot writes anything else.
     // While the head stays unsettled no message goes out, but everything else goes on.
     let draining = await drainOutbox();
@@ -2327,6 +2617,8 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
     if (stop.read) read = stop.read;
     if (stop.done) {
       if (pendingReqState().active) reconcilePendingRequest({ projection: null, read, targetRunId: null, batch: null });
+      if (providerRetryState().active) reconcileProviderRetry({ projection: null, read, targetRunId: null, batch: null });
+      if (silentTurnState().active) reconcileSilentTurn({ projection: null, read, targetRunId: null, batch: null });
       await drain();
       return stop.done;
     }
@@ -2346,16 +2638,22 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
         if (lastVerdict.get(b.id) !== `${v.state}/${v.action}`) { lastVerdict.set(b.id, `${v.state}/${v.action}`); log.emit("bridge.reconcile", { bot: name, ...v }); }
         const busy = isBusy(read);
         let prActive = false;
-        if (busy || pendingReqState().active !== null) {
+        let retryActive = false;
+        let silentActive = false;
+        if (busy || pendingReqState().active !== null || providerRetryState().active !== null || silentTurnState().active !== null) {
           let projection: Projection | null = null;
           try { projection = await t3.projection(threadId); } catch (e) { log.emit("bridge.projection_unavailable", { bot: name, error: errText(e) }); }
           const pr = reconcilePendingRequest({ projection, read, targetRunId: null, batch: null });
+          const rr = reconcileProviderRetry({ projection, read, targetRunId: null, batch: null });
+          const sr = reconcileSilentTurn({ projection, read, targetRunId: null, batch: null });
           prActive = pr.active;
-          if (pr.queued) await drain();
+          retryActive = rr.active;
+          silentActive = sr.active;
+          if (pr.queued || rr.queued || sr.queued) await drain();
         }
         // Waiting on a human resolution, not t3 progress: report idle once alerts/outbox are drained and nothing is
         // actively running, so the step loop stays on the idle cadence instead of polling every 3 s (#113).
-        const waitingOnHumanOnly = gateOpen() && !busy && !prActive && !buffer.outboxHead(conversationKey) && !buffer.unpostedDelivered(conversationKey).length && !resetState() && !stopState();
+        const waitingOnHumanOnly = gateOpen() && !busy && !prActive && !retryActive && !silentActive && !buffer.outboxHead(conversationKey) && !buffer.unpostedDelivered(conversationKey).length && !resetState() && !stopState();
         return { phase: waitingOnHumanOnly ? "idle" : "open", ...v };
       }
       let projection: Projection | null = null, queue: QueueList | null = null;
@@ -2364,7 +2662,9 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
       if (b.status === "resolved" || b.status === "cancelled") {
         // ended by a decision; newer input waits until t3 is verified to hold nothing pending for it
         const pr = reconcilePendingRequest({ projection, read, targetRunId: batchRunId(b, read) ?? null, batch: null });
-        if (pr.queued) await drain();
+        const rr = reconcileProviderRetry({ projection, read, targetRunId: null, batch: null });
+        const sr = reconcileSilentTurn({ projection, read, targetRunId: null, batch: null });
+        if (pr.queued || rr.queued || sr.queued) await drain();
         const st = settlement(b, { projection, queue });
         if (st.settled) { buffer.markSettled(b.id); log.emit("bridge.settled", { bot: name, batchId: b.id, why: st.why }); }
         else if (lastVerdict.get(b.id) !== `unsettled/${st.why}`) { lastVerdict.set(b.id, `unsettled/${st.why}`); log.emit("bridge.unsettled", { bot: name, batchId: b.id, why: st.why }); }
@@ -2383,20 +2683,22 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
       else if (v.action === "escalate") buffer.setStatus(b.id, "escalated", { error: `${v.state}: ${v.why ?? ""}` });
       const liveBatch = buffer.batch(b.id) ?? b;
       const targetRunId = v.state === "queued" ? null : (batchRunId(liveBatch, read) ?? null);
-      const pr = reconcilePendingRequest({
-        projection, read, targetRunId,
-        batch: liveBatch.status === "sent" ? liveBatch : null,
-      });
-      if (pr.queued) await drain();
+      const sentBatch = liveBatch.status === "sent" ? liveBatch : null;
+      const pr = reconcilePendingRequest({ projection, read, targetRunId, batch: sentBatch });
+      const rr = reconcileProviderRetry({ projection, read, targetRunId, batch: sentBatch });
+      const sr = reconcileSilentTurn({ projection, read, targetRunId, batch: sentBatch });
+      if (pr.queued || rr.queued || sr.queued) await drain();
       if ((v.state === "running" || v.state === "queued") && !pr.active) await typing();
       return { phase: "open", ...v };
     }
     const busy = isBusy(read);
-    if (busy || pendingReqState().active !== null) {
+    if (busy || pendingReqState().active !== null || providerRetryState().active !== null || silentTurnState().active !== null) {
       let projection: Projection | null = null;
       try { projection = await t3.projection(threadId); } catch (e) { log.emit("bridge.projection_unavailable", { bot: name, error: errText(e) }); }
       const pr = reconcilePendingRequest({ projection, read, targetRunId: null, batch: null });
-      if (pr.queued) await drain();
+      const rr = reconcileProviderRetry({ projection, read, targetRunId: null, batch: null });
+      const sr = reconcileSilentTurn({ projection, read, targetRunId: null, batch: null });
+      if (pr.queued || rr.queued || sr.queued) await drain();
     }
     if (!gateOpen()) return { phase: "catching-up" };
     if (busy || !buffer.buffered(conversationKey, reset.limit).length) return { phase: busy ? "busy" : "idle" };

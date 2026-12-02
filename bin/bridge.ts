@@ -20,6 +20,7 @@ import type { ScheduleHandoff } from "../lib/schedule-handoff.ts";
 //   BRIDGE_EXCHANGE_CAP      optional, bot-to-bot messages without a human message between (default 2, 0 = off)
 //   BRIDGE_SILENT_FEEDBACK   optional, deliberate NO_REPLY feedback on direct person mentions: note|reaction|off (default note)
 //   BRIDGE_T3_APP_LABEL      optional, where to direct the user when alerting on blocking t3 approvals/inputs (default "the t3 app")
+//   BRIDGE_CODEX_LOG         optional, path to Codex's SQLite log for silent-turn retry reason lookup (#115; default ~/.codex/logs_2.sqlite; "off" disables)
 //   BRIDGE_NOTES_DIR         optional, absolute path of the bot's notes root (the Discord tool's DISCORD_TOOL_NOTES):
 //                            threads archived by /new are exported into its sessions/ (#50)
 //   BRIDGE_WORKSPACE         optional, absolute path of the agent's workspace (the Discord tool's DISCORD_TOOL_WORKSPACE):
@@ -30,6 +31,7 @@ import type { ScheduleHandoff } from "../lib/schedule-handoff.ts";
 // Writer lock: `<directory of BRIDGE_DB>/<bot>.lock.db`, held for the life of the process (lib/lock.ts); a second
 // bridge for the same bot exits with status 4 ("lease held"). Ops starts the successor once the holder has exited.
 import { lstatSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { openBuffer } from "../lib/buffer.ts";
 import { acquireBotLock, LockHeldError, type BotLock } from "../lib/lock.ts";
@@ -123,6 +125,8 @@ if (notesRoot !== undefined && (!notesRoot.startsWith("/") || !(() => { try { re
 const workspace = process.env.BRIDGE_WORKSPACE || undefined;
 if (workspace !== undefined && (!workspace.startsWith("/") || !(() => { try { return lstatSync(workspace).isDirectory(); } catch { return false; } })())) { console.error("BRIDGE_WORKSPACE: an absolute path of an existing directory (not a symlink)"); process.exit(2); }
 const inboxDir = workspace ? join(workspace, ".inbox") : undefined;
+const codexLogEnv = process.env.BRIDGE_CODEX_LOG?.trim();
+const codexLogPath = codexLogEnv === "off" ? undefined : (codexLogEnv || join(homedir(), ".codex", "logs_2.sqlite"));
 let dmUserIds: string[];
 try { dmUserIds = dmUsers(process.env.BRIDGE_DM_USERS, allowedAuthors); } catch (e) { console.error((e as Error).message); process.exit(2); }
 // writes: the bot's channels, its DM channels (opened below), threads its tool created in a channel, and verified child threads
@@ -182,7 +186,7 @@ for (const [i, channelId] of conversations.entries()) {
   if (!dm) parentChannels.set(channelId, { name: channelName, botRoleId });
   bots.push(makeBot({
     name: cfg.name, conversationKey, channelId, channelName, threadLabel: `${cfg.name} #${channelName}`, botUserId: cfg.id, botRoleId, projectId, modelSelection,
-    allowedAuthors: dm ? dms.filter((d) => d.channelId === channelId).map((d) => d.userId) : allowedAuthors, allowedBots: crew.allowedBots, exchangeCap: crew.exchangeCap, silentFeedback: crew.silentFeedback, t3AppLabel: crew.t3AppLabel, attachmentsDir, inboxDir, approvalOwnerId: dm ? null : approvalOwnerId, dm, notesRoot, startedAt: START_MS, version: VERSION,
+    allowedAuthors: dm ? dms.filter((d) => d.channelId === channelId).map((d) => d.userId) : allowedAuthors, allowedBots: crew.allowedBots, exchangeCap: crew.exchangeCap, silentFeedback: crew.silentFeedback, t3AppLabel: crew.t3AppLabel, codexLogPath, attachmentsDir, inboxDir, approvalOwnerId: dm ? null : approvalOwnerId, dm, notesRoot, startedAt: START_MS, version: VERSION,
     ...(dm ? {} : { activeThreads: () => threads?.activeThreadsFor(channelId) ?? [] }),
     buffer, t3: t3Adapter({ mcp, policy: policyFor(conversationKey), log: mcpLog, projectionTokenPath: PUSH_TOKEN_PATH, approval: dm ? undefined : approvalFor(conversationKey) }), discord, log, session,
   }));
@@ -207,7 +211,7 @@ threads = makeThreadManager({
       name: cfg.name, conversationKey, channelId: record.threadId, channelName: record.name,
       threadLabel: `${cfg.name} #${record.parentName} / ${shortName}`,
       botUserId: cfg.id, botRoleId, projectId, modelSelection,
-      allowedAuthors, allowedBots: crew.allowedBots, exchangeCap: crew.exchangeCap, silentFeedback: crew.silentFeedback, t3AppLabel: crew.t3AppLabel, attachmentsDir, inboxDir, approvalOwnerId, dm: false, notesRoot, startedAt: START_MS, version: VERSION,
+      allowedAuthors, allowedBots: crew.allowedBots, exchangeCap: crew.exchangeCap, silentFeedback: crew.silentFeedback, t3AppLabel: crew.t3AppLabel, codexLogPath, attachmentsDir, inboxDir, approvalOwnerId, dm: false, notesRoot, startedAt: START_MS, version: VERSION,
       threadContext: { parentId: record.parentId, parentName: record.parentName, threadName: record.name, isPrivate: record.type === 12, starter: record.starter ?? null },
       buffer, t3: t3Adapter({ mcp, policy: policyFor(conversationKey), log: mcpLog, projectionTokenPath: PUSH_TOKEN_PATH, approval: approvalFor(conversationKey) }), discord, log, session,
     });

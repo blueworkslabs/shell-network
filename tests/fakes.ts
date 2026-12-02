@@ -5,7 +5,13 @@ import type { ApprovalDecision, CreateMessagePayload, DiscordMessage, InterruptR
 
 const TERMINAL = new Set(["completed", "failed", "cancelled", "interrupted", "rolled_back"]);
 
-export interface FakeRun { runId: string; ordinal: number; status: string; userMessageId: string; text: string; queueHeld?: boolean; inputType?: "user_message" | "notification" }
+export interface FakeRun {
+  runId: string; ordinal: number; status: string; userMessageId: string; text: string;
+  queueHeld?: boolean; inputType?: "user_message" | "notification";
+  startedAt?: string | null; requestedAt?: string | null;
+  providerInstanceId?: string; providerKind?: string | null;
+  providerSessionId?: string | null; providerThreadId?: string | null;
+}
 export interface FakeThread { id: string; projectId: string; title: string; worktreePath?: string | null; modelSelection?: ModelSelection; runs: FakeRun[]; items: ReadItem[]; queue: QueueItem[]; archived?: boolean; nodes: ProjectionNode[]; runtimeRequests: ProjectionRuntimeRequest[]; turnItems: ProjectionTurnItem[] }
 export interface Crash { buffer?: { close(): void }; send?: "before" | "after"; launch?: "after"; interrupt?: "before" | "after"; archive?: "after"; post?: "before" | "after"; react?: "before" }
 export interface FakeCall { tool: string; title?: string; threadId?: string; runId?: string; mode?: string; clientRequestId?: string; message?: string; requestId?: string; decision?: ApprovalDecision; commandId?: string }
@@ -99,7 +105,15 @@ export function fakeT3({ clientId = "fake" }: { clientId?: string } = {}): FakeT
       const t = th(threadId);
       return {
         thread: { id: t.id, title: t.title, worktreePath: t.worktreePath ?? null },
-        runs: t.runs.map((r) => ({ id: r.runId, ordinal: r.ordinal, status: r.status, queueHeld: r.queueHeld ?? false, userMessageId: r.userMessageId })),
+        runs: t.runs.map((r) => ({
+          id: r.runId, ordinal: r.ordinal, status: r.status, queueHeld: r.queueHeld ?? false, userMessageId: r.userMessageId,
+          ...(r.startedAt !== undefined ? { startedAt: r.startedAt } : {}),
+          ...(r.requestedAt !== undefined ? { requestedAt: r.requestedAt } : {}),
+          ...(r.providerInstanceId !== undefined ? { providerInstanceId: r.providerInstanceId } : {}),
+          ...(r.providerKind !== undefined ? { providerKind: r.providerKind } : {}),
+          ...(r.providerSessionId !== undefined ? { providerSessionId: r.providerSessionId } : {}),
+          ...(r.providerThreadId !== undefined ? { providerThreadId: r.providerThreadId } : {}),
+        })),
         nodes: t.nodes.map((node) => ({ ...node })),
         runtimeRequests: t.runtimeRequests.map((req) => ({ ...req, ...(req.responseCapability ? { responseCapability: { ...req.responseCapability } } : {}) })),
         turnItems: t.turnItems.map((it) => ({ ...it })),

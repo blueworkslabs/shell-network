@@ -1,0 +1,407 @@
+// Provider retry notices, silent-turn alerts, and Codex log lookup (#115):
+// node --test tests/provider-alerts.test.ts
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { symlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { type Buffer } from "../lib/buffer.ts";
+import { makeBot } from "../lib/bot.ts";
+import { conversationKeyFor } from "../lib/bots.ts";
+import { lookupCodexRetry, parseCodexRetryBody } from "../lib/codexlog.ts";
+import { memoryLog } from "../lib/log.ts";
+import {
+  DEFAULT_SILENT_TURN_ALERT_MS,
+  mapProviderReason,
+} from "../lib/stuck.ts";
+import { fakeDiscord, fakeT3, HUMAN_ID } from "./fakes.ts";
+import { openTempBuffer, tempDir } from "./tmp.ts";
+
+const CH = "100000000000000115", BOT = "333333333333333333";
+const MIN = 60_000;
+
+function createCodexLogDb(rows: { ts: number; tsNanos?: number; level?: string; target?: string; threadId?: string | null; body: string }[]): string {
+  const dir = tempDir("codex-log-");
+  const dbPath = join(dir, "logs_2.sqlite");
+  const db = new DatabaseSync(dbPath);
+  db.exec(`CREATE TABLE logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts INTEGER NOT NULL,
+    ts_nanos INTEGER NOT NULL,
+    level TEXT NOT NULL,
+    target TEXT NOT NULL,
+    feedback_log_body TEXT,
+    thread_id TEXT
+  )`);
+  const ins = db.prepare("INSERT INTO logs (ts, ts_nanos, level, target, feedback_log_body, thread_id) VALUES (?, ?, ?, ?, ?, ?)");
+  for (const r of rows) {
+    ins.run(r.ts, r.tsNanos ?? 0, r.level ?? "WARN", r.target ?? "codex_core::responses_retry", r.body, r.threadId ?? null);
+  }
+  db.close();
+  return dbPath;
+}
+
+function world({
+  botKey = "codex",
+  botName = "Codex",
+  instanceId = "crewCodex",
+  model = "gpt-5.4",
+  silentTurnAlertMs,
+  codexLogPath,
+  lookupCodexRetry: customLookup,
+}: {
+  botKey?: string;
+  botName?: string;
+  instanceId?: string;
+  model?: string;
+  silentTurnAlertMs?: number;
+  codexLogPath?: string;
+  lookupCodexRetry?: typeof lookupCodexRetry;
+} = {}) {
+  const dir = tempDir("prov-alert-");
+  const path = join(dir, "buffer.db");
+  const key = conversationKeyFor(botKey, CH);
+  let clock = Date.UTC(2026, 11, 2, 7, 0, 0); // 2026-12-02T07:00:00Z
+  const now = () => clock;
+  const t3 = fakeT3();
+  const discord = fakeDiscord({ channelId: CH, botUserId: BOT, now });
+  const log = memoryLog();
+  const w = {
+    path, key, t3, discord, log, now,
+    buffer: null as unknown as Buffer,
+    bot: null as unknown as ReturnType<typeof makeBot>,
+    start() {
+      w.buffer = openTempBuffer(path, { now });
+      w.bot = makeBot({
+        name: botName, conversationKey: key, channelId: CH, channelName: "shell-network",
+        botUserId: BOT, allowedAuthors: [HUMAN_ID], projectId: `proj-${botKey}`,
+        modelSelection: { instanceId, model },
+        ...(silentTurnAlertMs !== undefined ? { silentTurnAlertMs } : {}),
+        ...(codexLogPath !== undefined ? { codexLogPath } : {}),
+        ...(customLookup !== undefined ? { lookupCodexRetry: customLookup } : {}),
+        buffer: w.buffer, t3, discord, log, now, session: () => "s1",
+      });
+      return w;
+    },
+    restart() { try { w.buffer.close(); } catch {} return w.start(); },
+    tick: (ms: number) => { clock += ms; },
+    step: () => w.bot.step(),
+    thread: () => w.buffer.kvGet(`${key}:threadId`)!,
+    lastRun: () => w.t3.threads.get(w.thread())!.runs.at(-1)!,
+  };
+  w.start();
+  w.bot.initWatermark(clock - 60_000);
+  return w;
+}
+
+const assertNoLeaks = (text: string) => {
+  for (const bad of ["req_", "request_id", "run:", "thread-", "bridge-", "http", "Selected model", "help.openai.com", "/home/", "/tmp/"]) {
+    assert.ok(!text.includes(bad), `leaked raw detail "${bad}" in: ${text}`);
+  }
+  assert.ok(!/<@/.test(text), `alert must carry no mentions: ${text}`);
+  assert.ok(!/[0-9a-f]{8}-[0-9a-f-]{27}/i.test(text), `leaked uuid in: ${text}`);
+};
+
+test("REASON MAPPING (#115): maps known provider messages and never leaks request ids or raw provider text", () => {
+  assert.equal(mapProviderReason({ message: "Selected model is at capacity. Please try a different model. request_id=req_abc123456789" }), "model at capacity");
+  assert.equal(mapProviderReason({ message: "HTTP 429 Too Many Requests (req_999999999)" }), "rate limited");
+  assert.equal(mapProviderReason({ message: "stream disconnected before completion; include request_id=req_deadbeef" }), "stream disconnected");
+  assert.equal(mapProviderReason({ message: "503 Service Unavailable" }), "provider server error");
+  assert.equal(mapProviderReason({ message: "Request timed out after 60s" }), "provider timed out");
+  assert.equal(mapProviderReason({ message: "Opaque error with req_12345678", class: "rate_limit" }), "rate limited");
+  assert.equal(mapProviderReason({ message: "Opaque error with req_12345678", class: "upstream_busy" }), "upstream busy");
+  assert.equal(mapProviderReason({ message: "Opaque error with req_12345678", class: "req_12345678", code: "019a2b3c4d5e6f70" }), null);
+  assert.equal(mapProviderReason({ message: "Unmapped text containing secret-id-987654321" }), null);
+});
+
+test("PROVIDER RETRY (#115): posts once per episode with mapped reason and no raw text/mentions, suppresses 2nd retry, replies on Provider recovered or run end", async () => {
+  const w = world();
+  await w.bot.accept(w.discord.userSays("run task"));
+  await w.step(); // sends batch
+  const tid = w.thread();
+  const th = w.t3.threads.get(tid)!;
+  const run = w.lastRun();
+  const sendsBefore = w.t3.sends().length;
+
+  // 1. First Provider retry item (with request_id in raw message!)
+  th.turnItems.push({
+    id: "err-1", type: "error", title: "Provider retry", runId: run.runId,
+    createdAt: new Date(w.now()).toISOString(),
+    updatedAt: new Date(w.now()).toISOString(),
+    failure: { class: "capacity", message: "Selected model is at capacity. Please include request_id=req_leak999999", retryable: true },
+    retry: { attempt: 1, maxAttempts: 2 },
+  });
+  await w.step();
+  const retryPosts = w.discord.botPosts().filter((m) => m.content.startsWith("⚠️ Codex: the provider is retrying"));
+  assert.equal(retryPosts.length, 1);
+  assert.equal(retryPosts[0].content, "⚠️ Codex: the provider is retrying (model at capacity, attempt 1 of 2).");
+  assertNoLeaks(retryPosts[0].content);
+  assert.equal(w.t3.sends().length, sendsBefore, "nothing injected into t3 thread");
+
+  // Verify no mentions on the outbox/REST write
+  const lastWrite = w.discord.writes.filter((x) => x.kind === "message").at(-1)!;
+  assert.deepEqual(lastWrite.payload?.allowed_mentions, { parse: [] });
+
+  // 2. Second retry in the SAME episode posts nothing (also across restart)
+  w.tick(30_000);
+  th.turnItems.push({
+    id: "err-2", type: "error", title: "Provider retry", runId: run.runId,
+    createdAt: new Date(w.now()).toISOString(),
+    updatedAt: new Date(w.now()).toISOString(),
+    failure: { class: "capacity", message: "Selected model is at capacity (req_second)", retryable: true },
+    retry: { attempt: 2, maxAttempts: 2 },
+  });
+  await w.step();
+  w.restart();
+  await w.step();
+  assert.equal(w.discord.botPosts().filter((m) => m.content.startsWith("⚠️ Codex: the provider is retrying")).length, 1);
+
+  // 3. Provider recovered posts ONE follow-up as a reply to the first line
+  w.tick(30_000);
+  th.turnItems.push({
+    id: "rec-1", type: "error", title: "Provider recovered", runId: run.runId,
+    createdAt: new Date(w.now()).toISOString(),
+    updatedAt: new Date(w.now()).toISOString(),
+  });
+  await w.step();
+  const clearPosts = w.discord.botPosts().filter((m) => m.content.startsWith("✅ Codex:"));
+  assert.equal(clearPosts.length, 1);
+  assert.equal(clearPosts[0].content, "✅ Codex: the provider recovered.");
+  assert.equal(clearPosts[0].message_reference?.message_id, retryPosts[0].id, "follow-up replies to the retry alert");
+  assertNoLeaks(clearPosts[0].content);
+
+  // 4. Second episode after recovery posts once, then run failure clears as a reply
+  w.tick(30_000);
+  th.turnItems.push({
+    id: "err-3", type: "error", title: "Provider retry", runId: run.runId,
+    createdAt: new Date(w.now()).toISOString(),
+    updatedAt: new Date(w.now()).toISOString(),
+    failure: { message: "stream disconnected before completion (request_id=req_abc999)" },
+    retry: { attempt: 1, maxAttempts: 3 },
+  });
+  await w.step();
+  const retry2 = w.discord.botPosts().filter((m) => m.content.startsWith("⚠️ Codex: the provider is retrying"));
+  assert.equal(retry2.length, 2);
+  assert.equal(retry2[1].content, "⚠️ Codex: the provider is retrying (stream disconnected, attempt 1 of 3).");
+  assertNoLeaks(retry2[1].content);
+
+  w.t3.fail(tid, run.runId);
+  await w.step();
+  const endClear = w.discord.botPosts().filter((m) => m.content.startsWith("✅ Codex:")).at(-1)!;
+  assert.equal(endClear.content, "✅ Codex: the turn ended (failed).");
+  assert.equal(endClear.message_reference?.message_id, retry2[1].id);
+});
+
+test("SILENT TURN (#115): alerts once at 5 min when nothing is open and no blocking request is pending; stays quiet with running command or pending approval; clears when moving again or ended", async () => {
+  const w = world({ botKey: "gem", botName: "Gem", instanceId: "crewGem", model: "gemini-4-neon" });
+  await w.bot.accept(w.discord.userSays("analyze repo"));
+  await w.step();
+  const tid = w.thread();
+  const th = w.t3.threads.get(tid)!;
+  const run = w.lastRun();
+  run.startedAt = new Date(w.now()).toISOString();
+
+  // 1. Open command_execution running for 10 min -> NO silence alert
+  th.turnItems.push({
+    id: "cmd-1", type: "command_execution", runId: run.runId, status: "running",
+    updatedAt: new Date(w.now()).toISOString(),
+  });
+  w.tick(10 * MIN);
+  await w.step();
+  assert.equal(w.discord.botPosts().filter((m) => m.content.includes("silent")).length, 0, "open running item suppresses silence alert");
+
+  // 2. Command completes now -> silence clock starts from its updatedAt
+  th.turnItems[0].status = "completed";
+  th.turnItems[0].updatedAt = new Date(w.now()).toISOString();
+  await w.step();
+
+  // 3. Pending blocking approval for 6 min -> NO silence alert (#108 handles it)
+  th.nodes.push({ id: "node:apv", runId: run.runId, kind: "approval_request", status: "waiting", runtimeRequestId: "req-apv" });
+  th.runtimeRequests.push({ id: "req-apv", nodeId: "node:apv", kind: "command", status: "pending", responseCapability: { type: "live" }, createdAt: new Date(w.now()).toISOString() });
+  th.turnItems.push({ id: "apv-1", type: "approval_request", requestId: "req-apv", runId: run.runId, nodeId: "node:apv", status: "waiting", updatedAt: new Date(w.now()).toISOString() });
+  w.tick(6 * MIN);
+  await w.step();
+  assert.equal(w.discord.botPosts().filter((m) => m.content.includes("silent")).length, 0, "pending blocking request suppresses silence alert");
+
+  // Resolve approval and record fresh activity timestamp
+  th.runtimeRequests[0].status = "resolved";
+  th.nodes[0].status = "completed";
+  th.turnItems[1].status = "completed";
+  th.turnItems[1].updatedAt = new Date(w.now()).toISOString();
+  await w.step();
+
+  // 4. Under 5 min -> still no alert
+  w.tick(DEFAULT_SILENT_TURN_ALERT_MS - 1_000);
+  await w.step();
+  assert.equal(w.discord.botPosts().filter((m) => m.content.includes("silent")).length, 0);
+
+  // 5. Reaches 5 min with nothing open -> fires ONCE (also deduplicated across restart)
+  w.tick(1_000);
+  await w.step();
+  const alerts = w.discord.botPosts().filter((m) => m.content.startsWith("⚠️ Gem has been silent"));
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0].content, "⚠️ Gem has been silent for 5 min with nothing running.");
+  assertNoLeaks(alerts[0].content);
+
+  w.tick(2 * MIN);
+  await w.step();
+  w.restart();
+  await w.step();
+  assert.equal(w.discord.botPosts().filter((m) => m.content.startsWith("⚠️ Gem has been silent")).length, 1);
+
+  // 6. Run moves again -> posts reply follow-up
+  th.turnItems.push({
+    id: "cmd-2", type: "command_execution", runId: run.runId, status: "running",
+    updatedAt: new Date(w.now()).toISOString(),
+  });
+  await w.step();
+  const clear1 = w.discord.botPosts().filter((m) => m.content.startsWith("✅ Gem"));
+  assert.equal(clear1.length, 1);
+  assert.equal(clear1[0].content, "✅ Gem is moving again.");
+  assert.equal(clear1[0].message_reference?.message_id, alerts[0].id);
+
+  // 7. Second silence episode -> fires again, then run completes -> clears as reply
+  th.turnItems[2].status = "completed";
+  th.turnItems[2].updatedAt = new Date(w.now()).toISOString();
+  w.tick(5 * MIN);
+  await w.step();
+  const alerts2 = w.discord.botPosts().filter((m) => m.content.startsWith("⚠️ Gem has been silent"));
+  assert.equal(alerts2.length, 2);
+
+  w.t3.complete(tid, run.runId, "finished work");
+  await w.step();
+  const clear2 = w.discord.botPosts().filter((m) => m.content.includes("silent turn finished"));
+  assert.equal(clear2.length, 1);
+  assert.equal(clear2[0].content, "✅ Gem: the silent turn finished.");
+  assert.equal(clear2[0].message_reference?.message_id, alerts2[1].id);
+});
+
+test("CODEX LOG LOOKUP (#115): silence alert includes mapped reason + retry time from Codex SQLite log (matched once); missing/unreadable/ambiguous logs fall back cleanly", async () => {
+  const nativeTid = "019d2000-1111-7222-8333-444444444444";
+  const otherTid = "019d2000-9999-7222-8333-444444444444";
+  const t0 = Date.UTC(2026, 11, 2, 7, 0, 0);
+  // Logged 10s after turn went quiet: delay 318s -> retries at 07:05:28 UTC -> "07:05 UTC"
+  const logTsSec = Math.floor((t0 + 10_000) / 1000);
+  const logBody = `session_loop{thread_id=${nativeTid}}: stream disconnected - retrying sampling request (1/5 in 317.996554632s)... turn_id=019d2000-aaaa-7bbb-8ccc-dddddddddddd retries=1 max_retries=5 sampling_error=Selected model is at capacity. Please try a different model. request_id=req_secret123456`;
+
+  // Pure parser check
+  const parsed = parseCodexRetryBody(logBody, logTsSec);
+  assert.equal(parsed?.reason, "model at capacity");
+  assert.equal(new Date(parsed!.retryAtMs!).toISOString().slice(11, 16), "07:05");
+
+  // 1. Exact native thread_id match through makeBot + real SQLite file (even with another thread in the same window!)
+  const dbPath = createCodexLogDb([
+    { ts: logTsSec, threadId: otherTid, body: `stream disconnected - retrying sampling request (1/5 in 60s)... sampling_error=HTTP 429 rate limit` },
+    { ts: logTsSec, threadId: nativeTid, body: logBody },
+  ]);
+  let lookupCalls = 0;
+  const w = world({
+    codexLogPath: dbPath,
+    lookupCodexRetry: (args) => { lookupCalls++; return lookupCodexRetry(args); },
+  });
+  await w.bot.accept(w.discord.userSays("review PR"));
+  await w.step();
+  const tid = w.thread();
+  const th = w.t3.threads.get(tid)!;
+  const run = w.lastRun();
+  run.startedAt = new Date(t0).toISOString();
+  run.providerThreadId = nativeTid;
+
+  w.tick(5 * MIN);
+  await w.step();
+  const a1 = w.discord.botPosts().filter((m) => m.content.startsWith("⚠️ Codex has been silent"));
+  assert.equal(a1.length, 1);
+  assert.equal(a1[0].content, "⚠️ Codex has been silent for 5 min: model at capacity, retrying at 07:05 UTC.");
+  assertNoLeaks(a1[0].content);
+  assert.equal(lookupCalls, 1, "Codex log is queried once when alert fires");
+
+  // Subsequent ticks while still silent do NOT re-query Codex's log
+  w.tick(MIN);
+  await w.step();
+  assert.equal(lookupCalls, 1, "Codex log is never polled continuously");
+
+  // 2. Ambiguous time window (no native thread_id, 2 distinct thread_ids in window) -> fails closed (no reason)
+  const wAmbig = world({ codexLogPath: dbPath });
+  await wAmbig.bot.accept(wAmbig.discord.userSays("ambiguous case"));
+  await wAmbig.step();
+  wAmbig.lastRun().startedAt = new Date(t0).toISOString();
+  wAmbig.tick(5 * MIN);
+  await wAmbig.step();
+  const aAmbig = wAmbig.discord.botPosts().find((m) => m.content.startsWith("⚠️ Codex has been silent"))!;
+  assert.equal(aAmbig.content, "⚠️ Codex has been silent for 5 min with nothing running.");
+
+  // 3. Unambiguous time window (no native thread_id, 1 single thread_id in window) -> matches cleanly
+  const singleDbPath = createCodexLogDb([{ ts: logTsSec, threadId: nativeTid, body: logBody }]);
+  const wSingle = world({ codexLogPath: singleDbPath });
+  await wSingle.bot.accept(wSingle.discord.userSays("single-thread window"));
+  await wSingle.step();
+  wSingle.lastRun().startedAt = new Date(t0).toISOString();
+  wSingle.tick(5 * MIN);
+  await wSingle.step();
+  const aSingle = wSingle.discord.botPosts().find((m) => m.content.startsWith("⚠️ Codex has been silent"))!;
+  assert.equal(aSingle.content, "⚠️ Codex has been silent for 5 min: model at capacity, retrying at 07:05 UTC.");
+
+  // 4. Missing file, corrupt file, and symlink all fail closed without blocking or throwing
+  const badDir = tempDir("codex-bad-");
+  const corruptPath = join(badDir, "corrupt.sqlite");
+  writeFileSync(corruptPath, "not a sqlite database");
+  const linkPath = join(badDir, "link.sqlite");
+  symlinkSync(singleDbPath, linkPath);
+  for (const badPath of [join(badDir, "missing.sqlite"), corruptPath, linkPath]) {
+    assert.equal(lookupCodexRetry({ logPath: badPath, nativeThreadId: nativeTid, windowStartMs: t0, windowEndMs: t0 + 5 * MIN }), null);
+  }
+  const wMissing = world({ codexLogPath: join(badDir, "missing.sqlite") });
+  await wMissing.bot.accept(wMissing.discord.userSays("missing log"));
+  await wMissing.step();
+  wMissing.lastRun().startedAt = new Date(t0).toISOString();
+  wMissing.tick(5 * MIN);
+  await wMissing.step();
+  const aMissing = wMissing.discord.botPosts().find((m) => m.content.startsWith("⚠️ Codex has been silent"))!;
+  assert.equal(aMissing.content, "⚠️ Codex has been silent for 5 min with nothing running.");
+});
+
+test("CRASH RECOVERY (#115): unsent queued provider-retry and silent-turn alerts are withdrawn after restart if resolved while down", async () => {
+  // 1. Provider retry queued, crash before POST, provider recovers while down -> neither alert nor follow-up posts
+  const w1 = world();
+  await w1.bot.accept(w1.discord.userSays("retry crash test"));
+  await w1.step();
+  const tid1 = w1.thread();
+  const th1 = w1.t3.threads.get(tid1)!;
+  const run1 = w1.lastRun();
+  th1.turnItems.push({
+    id: "err-c1", type: "error", title: "Provider retry", runId: run1.runId,
+    createdAt: new Date(w1.now()).toISOString(),
+    updatedAt: new Date(w1.now()).toISOString(),
+    failure: { class: "capacity", message: "Selected model is at capacity" },
+    retry: { attempt: 1, maxAttempts: 2 },
+  });
+  w1.discord.crash.post = "before";
+  await assert.rejects(() => w1.step(), /CRASH at post/);
+  // Provider recovers while bridge is down
+  th1.turnItems.push({
+    id: "rec-c1", type: "error", title: "Provider recovered", runId: run1.runId,
+    createdAt: new Date(w1.now() + 10_000).toISOString(),
+    updatedAt: new Date(w1.now() + 10_000).toISOString(),
+  });
+  w1.restart();
+  await w1.step();
+  assert.equal(w1.discord.botPosts().length, 0, "stale unsent retry alert withdrawn without posting alert or follow-up");
+
+  // 2. Silent turn queued, crash before POST, run completes while down -> withdrawn cleanly and reply posts
+  const w2 = world({ botKey: "gem", botName: "Gem", instanceId: "crewGem", model: "gemini-4-neon" });
+  await w2.bot.accept(w2.discord.userSays("silent crash test"));
+  await w2.step();
+  const tid2 = w2.thread();
+  const run2 = w2.lastRun();
+  run2.startedAt = new Date(w2.now()).toISOString();
+  w2.tick(5 * MIN);
+  w2.discord.crash.post = "before";
+  await assert.rejects(() => w2.step(), /CRASH at post/);
+  // Run finishes while bridge is down
+  w2.t3.complete(tid2, run2.runId, "done after restart");
+  w2.restart();
+  await w2.step();
+  const posts2 = w2.discord.botPosts();
+  assert.equal(posts2.filter((m) => m.content.includes("silent")).length, 0, "stale unsent silence alert withdrawn");
+  assert.equal(posts2.filter((m) => m.content === "done after restart").length, 1, "reply still delivers cleanly");
+});

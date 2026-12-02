@@ -131,6 +131,9 @@ export interface ReadRun {
   runId: string;
   ordinal: number;
   status: RunStatus;
+  requestedAt?: string | null;
+  startedAt?: string | null;
+  completedAt?: string | null;
 }
 export interface ThreadRead {
   thread?: { activeRunId?: string | null; archived?: boolean; itemCount?: number; runCount?: number; [k: string]: unknown };
@@ -148,6 +151,13 @@ export interface ProjectionRun {
   queueHeld?: boolean;
   userMessageId?: string | null;
   providerInstanceId?: string;
+  providerKind?: string | null;
+  providerSessionId?: string | null;
+  providerThreadId?: string | null;
+  requestedAt?: string | null;
+  startedAt?: string | null;
+  completedAt?: string | null;
+  updatedAt?: string | null;
 }
 export interface ProjectionNode {
   id: string;
@@ -179,6 +189,7 @@ export interface ProjectionRuntimeRequest {
 export interface ProjectionTurnItem {
   id?: string;
   type: string;
+  title?: string | null;
   runId?: string | null;
   nodeId?: string | null;
   requestId?: string | null;
@@ -189,13 +200,35 @@ export interface ProjectionTurnItem {
   cwd?: string | null;
   workingDirectory?: string | null;
   status?: string | null;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+  failure?: { class?: string | null; message?: string | null; code?: string | null; retryable?: boolean | null } | null;
+  retry?: { attempt?: number | null; maxAttempts?: number | null } | null;
   responseMode?: string | null;
   secretStatus?: string | null;
   linkStatus?: string | null;
   feedbackStatus?: string | null;
 }
+export interface ProjectionSession {
+  id?: string;
+  providerInstanceId?: string | null;
+  providerKind?: string | null;
+  providerSessionId?: string | null;
+  providerThreadId?: string | null;
+  [k: string]: unknown;
+}
 export interface Projection {
-  thread?: { id?: string; worktreePath?: string | null; title?: string; [k: string]: unknown };
+  thread?: {
+    id?: string;
+    worktreePath?: string | null;
+    title?: string;
+    providerSessionId?: string | null;
+    providerThreadId?: string | null;
+    session?: ProjectionSession | null;
+    [k: string]: unknown;
+  };
+  session?: ProjectionSession | null;
+  sessions?: ProjectionSession[];
   runs: ProjectionRun[];
   nodes?: ProjectionNode[];
   runtimeRequests?: ProjectionRuntimeRequest[];

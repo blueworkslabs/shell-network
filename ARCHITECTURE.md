@@ -347,6 +347,18 @@ a timing SLA. No bridge code change was required.
   disabled when either is unset; note that the wrapper restricts normal bridge calls, not the token's server-granted
   `orchestration:operate` scope — see `SECURITY.md`), verifies t3 accepted it before reporting success, and records an
   audit entry in `watchdog_action` and the JSONL log. `/stop` remains the separate whole-turn cancellation command.
+- **Provider retries and silent turns** (`lib/stuck.ts`, `lib/codexlog.ts`, #115): for a live run belonging to an open
+  `sent` batch, the bridge surfaces t3 `Provider retry` (`type: "error"`) items once per retry episode with a mapped
+  short reason (e.g. `model at capacity`, never raw provider text or request ids) and posts a reply follow-up on
+  `Provider recovered` or run end. Separately, if a live `sent` turn has no open turn item (`running`/`pending`/
+  `in_progress`), no pending blocking request, and no activity (`updatedAt` or run start) for 5 minutes (configurable),
+  the bridge posts one silence alert and clears it when the run moves again or ends. For Codex providers, when the
+  silence alert fires, the bridge performs a single read-only lookup in `~/.codex/logs_2.sqlite` (overridable via
+  `BRIDGE_CODEX_LOG`, or `off`) for a matching `codex_core::responses_retry` warning inside the silent window (matching
+  native `thread_id` when exposed, else an unambiguous single-thread time window; failing closed on missing/unreadable
+  logs or ambiguity and posting the silence alert without a reason). Both go out through the outbox with no
+  mentions (revalidating any unsent queued alert after a restart so resolved episodes are withdrawn) and never inject
+  into the running t3 thread.
 - **Watchdog**: findings need the same condition in two snapshots at least 60 s apart.
   - Held queue: `queue.resume`, up to 3 times, 2 min apart, then a notice.
   - Every action is recorded before it is taken.

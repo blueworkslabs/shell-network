@@ -276,6 +276,20 @@ private rotation permissions, generation retention and the aggregate budget.
 Disabling the timer stops future pruning; already-expired log content cannot be
 restored. Roll back service overrides independently of the bridge code.
 
+## Recovering a silent or stuck turn (#115)
+
+Look for capacity warnings in Codex's log first (`~/.codex/logs_2.sqlite`, `WARN` rows with target
+`codex_core::responses_retry` in the silent window). If Codex logged a retry-after delay (for example,
+`Selected model is at capacity`), wait for the scheduled retry time unless the turn must be cancelled immediately.
+
+If no retry reason is logged and the turn remains stalled:
+
+1. Interrupt only that running turn with `/stop` in the bot's Discord channel (or `t3_thread_interrupt` targeting that
+   exact `runId` — never `stop: true` and never restart t3 or other agents).
+2. If the batch escalated (for example `run-failed` or `run-interrupted`), resolve or cancel that single batch in the
+   buffer DB once t3 confirms the run is terminal and no queue entry remains for it.
+3. Continue in the same Discord channel and t3 thread; no `/new` or thread reset is needed.
+
 ## PR lookup warning
 
 On t3 0.1.11, Git status polling can log `PR lookup failed.` with

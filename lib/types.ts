@@ -131,6 +131,9 @@ export interface ReadRun {
   runId: string;
   ordinal: number;
   status: RunStatus;
+  requestedAt?: string | null;
+  startedAt?: string | null;
+  completedAt?: string | null;
 }
 export interface ThreadRead {
   thread?: { activeRunId?: string | null; archived?: boolean; itemCount?: number; runCount?: number; [k: string]: unknown };
@@ -141,6 +144,13 @@ export interface ThreadRead {
   earlierPosition?: number | null;
   [k: string]: unknown;
 }
+export interface ProjectionNativeRef {
+  driver?: string | null;
+  nativeId?: string | null;
+  strength?: "strong" | "weak" | "none" | string | null;
+  fingerprint?: string | null;
+  ordinal?: number | null;
+}
 export interface ProjectionRun {
   id: string;
   status: RunStatus;
@@ -148,6 +158,49 @@ export interface ProjectionRun {
   queueHeld?: boolean;
   userMessageId?: string | null;
   providerInstanceId?: string;
+  modelSelection?: { instanceId?: string; model?: string } | null;
+  providerThreadId?: string | null; // T3 provider-thread record id (joins projection.providerThreads[].id)
+  activeAttemptId?: string | null;  // T3 run-attempt record id (joins projection.attempts[].id)
+  requestedAt?: string | null;
+  startedAt?: string | null;
+  workStartedAt?: string | null;
+  completedAt?: string | null;
+  updatedAt?: string | null;
+}
+export interface ProjectionAttempt {
+  id: string;
+  runId: string;
+  attemptOrdinal?: number;
+  nativeThreadId?: string | null;
+  providerInstanceId?: string | null;
+  providerThreadId?: string | null;
+  providerTurnId?: string | null;
+  status?: string;
+  startedAt?: string | null;
+  completedAt?: string | null;
+}
+export interface ProjectionProviderSession {
+  id: string;
+  driver?: string | null;
+  providerInstanceId?: string | null;
+  status?: string;
+}
+export interface ProjectionProviderThread {
+  id: string;
+  driver?: string | null;
+  providerInstanceId?: string | null;
+  providerSessionId?: string | null;
+  nativeThreadRef?: ProjectionNativeRef | null;
+  status?: string;
+}
+export interface ProjectionProviderTurn {
+  id: string;
+  providerThreadId?: string | null;
+  runAttemptId?: string | null;
+  ordinal?: number;
+  nativeTurnRef?: ProjectionNativeRef | null;
+  nativeThreadRef?: ProjectionNativeRef | null;
+  status?: string;
 }
 export interface ProjectionNode {
   id: string;
@@ -179,6 +232,7 @@ export interface ProjectionRuntimeRequest {
 export interface ProjectionTurnItem {
   id?: string;
   type: string;
+  title?: string | null;
   runId?: string | null;
   nodeId?: string | null;
   requestId?: string | null;
@@ -189,14 +243,29 @@ export interface ProjectionTurnItem {
   cwd?: string | null;
   workingDirectory?: string | null;
   status?: string | null;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+  failure?: { class?: string | null; message?: string | null; code?: string | null; retryable?: boolean | null } | null;
+  retry?: { attempt?: number | null; maxAttempts?: number | null } | null;
   responseMode?: string | null;
   secretStatus?: string | null;
   linkStatus?: string | null;
   feedbackStatus?: string | null;
 }
 export interface Projection {
-  thread?: { id?: string; worktreePath?: string | null; title?: string; [k: string]: unknown };
+  thread?: {
+    id?: string;
+    worktreePath?: string | null;
+    title?: string;
+    providerInstanceId?: string | null;
+    activeProviderThreadId?: string | null;
+    [k: string]: unknown;
+  };
   runs: ProjectionRun[];
+  attempts?: ProjectionAttempt[];
+  providerSessions?: ProjectionProviderSession[];
+  providerThreads?: ProjectionProviderThread[];
+  providerTurns?: ProjectionProviderTurn[];
   nodes?: ProjectionNode[];
   runtimeRequests?: ProjectionRuntimeRequest[];
   turnItems?: ProjectionTurnItem[];

@@ -1501,7 +1501,7 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
       const liveRun = bound && open?.status === "sent"
         ? projection?.runs?.find((r) => r?.id === st.active!.runId && !TERMINAL.has(r.status) && r.status !== "queued") ?? null
         : null;
-      const found = liveRun ? findProviderRetryState(projection, liveRun.id) : null;
+      const found = liveRun ? findProviderRetryState(projection, liveRun.id, st.active.itemId ?? null) : null;
       if (liveRun && found?.status === "retrying" && found.episodeKey === st.active.episodeKey) {
         verifiedProviderRetrySeq = seq;
         return false;
@@ -1989,7 +1989,7 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
     return { active: active !== null, queued };
   }
   type ProviderRetryActive = {
-    seq: number; runId: string; episodeKey: string;
+    seq: number; runId: string; episodeKey: string; itemId?: string | null;
     reason?: string | null; attempt?: number | null; latestAttempt?: number | null; maxAttempts?: number | null; retryCount?: number;
   };
   type ProviderRetryAlertState = { seq: number; active: ProviderRetryActive | null };
@@ -2090,11 +2090,14 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
     buffer.atomically(() => {
       if (active) {
         const prev = active;
-        const prevState = findProviderRetryState(projection, prev.runId);
+        const prevState = findProviderRetryState(projection, prev.runId, prev.itemId ?? null);
         const rs = runStatusOf(prev.runId);
+        // Keep the episode open while the run is still live and either still retrying on the same episode or its
+        // retry item just flipped to terminal "failed" moments before the run itself flips to terminal.
         const stillSameEpisode = Boolean(
           liveRun && liveRun.id === prev.runId
-          && prevState?.status === "retrying" && prevState.episodeKey === prev.episodeKey
+          && prevState && (prevState.status === "retrying" || prevState.status === "failed")
+          && prevState.episodeKey === prev.episodeKey
           && (!rs || !TERMINAL.has(rs)),
         );
         if (stillSameEpisode && prevState) {
@@ -2111,8 +2114,9 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
             ? "ended"
             : prevState?.status === "recovered" || (prevState?.status === "retrying" && prevState.episodeKey !== prev.episodeKey)
               ? "recovered" : "ended";
-          const reason = prevState?.reason ?? prev.reason ?? null;
-          const attempts = prevState?.latestAttempt ?? prev.latestAttempt ?? prevState?.retryCount ?? prev.retryCount ?? prev.attempt ?? null;
+          const sameEpisodeTerminal = prevState && prevState.episodeKey === prev.episodeKey;
+          const reason = (sameEpisodeTerminal ? prevState.reason : null) ?? prev.reason ?? prevState?.reason ?? null;
+          const attempts = (sameEpisodeTerminal ? prevState.latestAttempt : null) ?? prev.latestAttempt ?? (sameEpisodeTerminal ? prevState.retryCount : null) ?? prev.retryCount ?? prev.attempt ?? null;
           emitRetryEnd(prev, outcome, rs, reason, attempts);
           active = null;
           changed = true;
@@ -2121,7 +2125,7 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
       if (!active && liveRun && found?.status === "retrying") {
         seq += 1;
         active = {
-          seq, runId: liveRun.id, episodeKey: found.episodeKey,
+          seq, runId: liveRun.id, episodeKey: found.episodeKey, itemId: found.itemId,
           reason: found.reason, attempt: found.attempt, latestAttempt: found.latestAttempt, maxAttempts: found.maxAttempts, retryCount: found.retryCount,
         };
         verifiedProviderRetrySeq = seq;

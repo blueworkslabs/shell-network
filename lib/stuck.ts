@@ -220,7 +220,8 @@ export interface ProviderFailureInfo {
 export interface ProviderRetryEpisode {
   runId: string;
   episodeKey: string;
-  status: "retrying" | "recovered";
+  itemId: string | null;
+  status: "retrying" | "recovered" | "failed";
   reason: string | null;
   attempt: number | null;
   latestAttempt: number | null;
@@ -319,8 +320,34 @@ const parseIsoMs = (v: unknown): number | null => {
   return Number.isFinite(ms) ? ms : null;
 };
 
-const isProviderRecoveredItem = (item: ProjectionTurnItem): boolean =>
-  item.type === "error" && typeof item.title === "string" && item.title.trim().toLowerCase() === "provider recovered";
+const isProviderRecoveredItem = (item: ProjectionTurnItem): boolean => {
+  if (item.type !== "error") return false;
+  const title = typeof item.title === "string" ? item.title.trim().toLowerCase() : "";
+  const status = typeof item.status === "string" ? item.status.trim().toLowerCase() : "";
+  return title === "provider recovered"
+    || title.startsWith("provider recovered")
+    || (item.retry != null && status === "completed");
+};
+
+const classifyRetryItem = (
+  item: ProjectionTurnItem,
+  activeItemId: string | null,
+): "retry" | "recovered" | "failed" | null => {
+  const title = typeof item.title === "string" ? item.title.trim().toLowerCase() : "";
+  const status = typeof item.status === "string" ? item.status.trim().toLowerCase() : "";
+  const isRetryTitle = title === "provider retry" || title.startsWith("retrying provider");
+  const isRecoveredTitle = title === "provider recovered" || title.startsWith("provider recovered");
+  const hasRetryMeta = item.retry != null && typeof item.retry === "object";
+  const isTrackedItem = Boolean(activeItemId && typeof item.id === "string" && item.id === activeItemId);
+
+  if (!isRetryTitle && !isRecoveredTitle && !hasRetryMeta && !isTrackedItem) return null;
+  if (isRecoveredTitle || status === "completed") return "recovered";
+  if (status && TERMINAL_STATUSES.has(status)) return "failed";
+  if (isRetryTitle) return "retry";
+  if (hasRetryMeta && ((!title && !status) || OPEN_ITEM_STATUSES.has(status))) return "retry";
+  if (isTrackedItem || hasRetryMeta) return "failed";
+  return null;
+};
 
 // Count tool calls executed by one run across projection.turnItems and (when complete) read.items (#117).
 // Returns null if neither projection nor a complete read is available (never guesses "no tools ran").
@@ -365,24 +392,26 @@ export function countRunToolCalls(
   return count;
 }
 
-// Inspect t3 projection.turnItems for "Provider retry" / "Provider recovered" items on one run (#115, #117).
-// Groups consecutive retries until "Provider recovered" into a single episode keyed by the first retry item,
-// tracking the latest attempt number, retry count, and latest mapped reason for failure reporting.
+// Inspect t3 projection.turnItems for provider retry lifecycle items on one run (#115, #117).
+// Supports both T3's in-place updates on the same item ID (Provider retry -> Provider recovered / terminal error)
+// and separate appended retry/recovery items. When `activeItemId` is provided, matches terminal updates to that
+// exact item so its final mapped reason and attempt count are preserved.
 export function findProviderRetryState(
   projection: Projection | null | undefined,
   targetRunId: string | null | undefined,
+  activeItemId: string | null = null,
 ): ProviderRetryEpisode | null {
   if (!projection || !targetRunId || !Array.isArray(projection.turnItems)) return null;
-  const events: { idx: number; ts: number | null; kind: "retry" | "recovered"; item: ProjectionTurnItem }[] = [];
+  const events: { idx: number; ts: number | null; kind: "retry" | "recovered" | "failed"; item: ProjectionTurnItem }[] = [];
   for (let idx = 0; idx < projection.turnItems.length; idx++) {
     const item = projection.turnItems[idx];
     if (!item || item.runId !== targetRunId || item.type !== "error") continue;
-    const title = typeof item.title === "string" ? item.title.trim().toLowerCase() : "";
-    if (title !== "provider retry" && title !== "provider recovered") continue;
+    const kind = classifyRetryItem(item, activeItemId);
+    if (!kind) continue;
     events.push({
       idx,
       ts: parseIsoMs(item.createdAt) ?? parseIsoMs(item.updatedAt),
-      kind: title === "provider retry" ? "retry" : "recovered",
+      kind,
       item,
     });
   }
@@ -394,18 +423,19 @@ export function findProviderRetryState(
   let current = null as ProviderRetryEpisode | null;
   let episodeNum = 0;
   for (const ev of events) {
+    const attempt = typeof ev.item.retry?.attempt === "number" && Number.isInteger(ev.item.retry.attempt) && ev.item.retry.attempt > 0 ? ev.item.retry.attempt : null;
+    const maxAttempts = typeof ev.item.retry?.maxAttempts === "number" && Number.isInteger(ev.item.retry.maxAttempts) && ev.item.retry.maxAttempts > 0 ? ev.item.retry.maxAttempts : null;
+    const mapped = mapProviderReason(ev.item.failure);
+    const itemId = typeof ev.item.id === "string" && ev.item.id ? ev.item.id : null;
+    const stableId = itemId
+      ?? (typeof ev.item.createdAt === "string" && ev.item.createdAt ? ev.item.createdAt : `ep${episodeNum + 1}`);
     if (ev.kind === "retry") {
-      const attempt = typeof ev.item.retry?.attempt === "number" && Number.isInteger(ev.item.retry.attempt) && ev.item.retry.attempt > 0 ? ev.item.retry.attempt : null;
-      const maxAttempts = typeof ev.item.retry?.maxAttempts === "number" && Number.isInteger(ev.item.retry.maxAttempts) && ev.item.retry.maxAttempts > 0 ? ev.item.retry.maxAttempts : null;
-      const mapped = mapProviderReason(ev.item.failure);
-      if (!current || current.status === "recovered") {
+      if (!current || current.status !== "retrying") {
         episodeNum++;
-        const stableId = typeof ev.item.id === "string" && ev.item.id ? ev.item.id
-          : typeof ev.item.createdAt === "string" && ev.item.createdAt ? ev.item.createdAt
-          : `ep${episodeNum}`;
         current = {
           runId: targetRunId,
           episodeKey: `${targetRunId}:${stableId}`,
+          itemId,
           status: "retrying",
           reason: mapped,
           attempt,
@@ -419,8 +449,46 @@ export function findProviderRetryState(
         if (maxAttempts !== null) current.maxAttempts = maxAttempts;
         if (mapped !== null) current.reason = mapped;
       }
-    } else if (current && current.status === "retrying") {
-      current.status = "recovered";
+    } else if (ev.kind === "recovered") {
+      if (!current || current.status !== "retrying") {
+        episodeNum++;
+        current = {
+          runId: targetRunId,
+          episodeKey: `${targetRunId}:${stableId}`,
+          itemId,
+          status: "recovered",
+          reason: mapped,
+          attempt,
+          latestAttempt: attempt,
+          maxAttempts,
+          retryCount: 1,
+        };
+      } else {
+        current.status = "recovered";
+        if (attempt !== null) current.latestAttempt = current.latestAttempt !== null ? Math.max(current.latestAttempt, attempt) : attempt;
+        if (maxAttempts !== null) current.maxAttempts = maxAttempts;
+        if (mapped !== null) current.reason = mapped;
+      }
+    } else if (ev.kind === "failed") {
+      if (!current || current.status !== "retrying") {
+        episodeNum++;
+        current = {
+          runId: targetRunId,
+          episodeKey: `${targetRunId}:${stableId}`,
+          itemId,
+          status: "failed",
+          reason: mapped,
+          attempt,
+          latestAttempt: attempt,
+          maxAttempts,
+          retryCount: 1,
+        };
+      } else {
+        current.status = "failed";
+        if (attempt !== null) current.latestAttempt = current.latestAttempt !== null ? Math.max(current.latestAttempt, attempt) : attempt;
+        if (maxAttempts !== null) current.maxAttempts = maxAttempts;
+        if (mapped !== null) current.reason = mapped;
+      }
     }
   }
   return current;

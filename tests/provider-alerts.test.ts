@@ -734,3 +734,136 @@ test("TOOL CALL COUNT ON FAILURE (#117): reports 0, 1, and N tool calls accurate
   );
   for (const p of [...posts1, ...posts3]) assertNoLeaks(p.content);
 });
+
+test("IN-PLACE SAME-ID RETRY UPDATES (#117): mutating the original retry item to recovered or terminal failure uses its final state, reason, and attempt count", async () => {
+  // 1a. Same-ID in-place recovery (title -> "Provider recovered", status -> "completed") after silence + retry
+  const wRec = world();
+  await wRec.bot.accept(wRec.discord.userSays("in-place recovery"));
+  await wRec.step();
+  const tidRec = wRec.thread();
+  const thRec = wRec.t3.threads.get(tidRec)!;
+  const runRec = wRec.lastRun();
+  runRec.startedAt = new Date(wRec.now()).toISOString();
+
+  wRec.tick(5 * MIN);
+  await wRec.step();
+  assert.equal(wRec.discord.botPosts().length, 1);
+
+  wRec.tick(30_000);
+  const retryItem = {
+    id: "retry-same-1", type: "error", title: "Provider retry" as string | null, status: "running" as string | null, runId: runRec.runId,
+    createdAt: new Date(wRec.now()).toISOString(), updatedAt: new Date(wRec.now()).toISOString(),
+    failure: { class: "capacity", message: "Selected model is at capacity" },
+    retry: { attempt: 1, maxAttempts: 5 },
+  };
+  thRec.turnItems.push(retryItem);
+  await wRec.step();
+  assert.equal(wRec.discord.botPosts().length, 2, "silence alert + retry line; no 'moving again'");
+  assert.equal(wRec.discord.botPosts()[1].content, "⚠️ Codex: the provider is retrying (model at capacity, attempt 1 of 5).");
+
+  // Mutate the SAME item in place to attempt 2 -> still retrying, no extra post
+  wRec.tick(30_000);
+  retryItem.retry = { attempt: 2, maxAttempts: 5 };
+  retryItem.updatedAt = new Date(wRec.now()).toISOString();
+  await wRec.step();
+  assert.equal(wRec.discord.botPosts().length, 2);
+
+  // Mutate the SAME item in place to "Provider recovered" / status "completed"
+  wRec.tick(30_000);
+  retryItem.title = "Provider recovered";
+  retryItem.status = "completed";
+  retryItem.updatedAt = new Date(wRec.now()).toISOString();
+  await wRec.step();
+  assert.equal(wRec.discord.botPosts().length, 3);
+  assert.equal(wRec.discord.botPosts()[2].content, "✅ Codex: the provider recovered.");
+  assert.equal(wRec.discord.botPosts()[2].message_reference?.message_id, wRec.discord.botPosts()[1].id);
+
+  // 1b. Same-ID in-place recovery where title stays "Provider retry" and only status becomes "completed"
+  wRec.tick(30_000);
+  const retryItem2 = {
+    id: "retry-same-2", type: "error", title: "Provider retry", status: "running", runId: runRec.runId,
+    createdAt: new Date(wRec.now()).toISOString(), updatedAt: new Date(wRec.now()).toISOString(),
+    failure: { class: "capacity" }, retry: { attempt: 1, maxAttempts: 3 },
+  };
+  thRec.turnItems.push(retryItem2);
+  await wRec.step();
+  assert.equal(wRec.discord.botPosts().length, 4);
+  wRec.tick(20_000);
+  retryItem2.status = "completed";
+  retryItem2.updatedAt = new Date(wRec.now()).toISOString();
+  await wRec.step();
+  assert.equal(wRec.discord.botPosts().length, 5);
+  assert.equal(wRec.discord.botPosts()[4].content, "✅ Codex: the provider recovered.");
+  assert.equal(wRec.discord.botPosts()[4].message_reference?.message_id, wRec.discord.botPosts()[3].id);
+
+  // 2a. Same-ID in-place terminal failure: initial attempt 1 (capacity) -> terminal item attempt 3 (rate_limit) on fail
+  const wFail = world();
+  await wFail.bot.accept(wFail.discord.userSays("in-place terminal failure"));
+  await wFail.step();
+  const tidFail = wFail.thread();
+  const thFail = wFail.t3.threads.get(tidFail)!;
+  const runFail = wFail.lastRun();
+  const failItem = {
+    id: "retry-fail-same", type: "error", title: "Provider retry", status: "running", runId: runFail.runId,
+    createdAt: new Date(wFail.now()).toISOString(), updatedAt: new Date(wFail.now()).toISOString(),
+    failure: { class: "capacity", message: "Selected model is at capacity" },
+    retry: { attempt: 1, maxAttempts: 5 },
+  };
+  thFail.turnItems.push(failItem);
+  await wFail.step();
+  assert.equal(wFail.discord.botPosts().length, 1);
+  assert.equal(wFail.discord.botPosts()[0].content, "⚠️ Codex: the provider is retrying (model at capacity, attempt 1 of 5).");
+
+  // Mutate the SAME item in place to terminal error (title changed, status failed, attempt 3, new final reason)
+  wFail.tick(2 * MIN);
+  failItem.title = "Provider error";
+  failItem.status = "failed";
+  failItem.failure = { class: "rate_limit", message: "HTTP 429 Too Many Requests (req_final999)" };
+  failItem.retry = { attempt: 3, maxAttempts: 5 };
+  failItem.updatedAt = new Date(wFail.now()).toISOString();
+  wFail.t3.fail(tidFail, runFail.runId);
+  await wFail.step();
+  await wFail.step();
+  assert.equal(wFail.discord.botPosts().length, 2, "retry line + one combined ❌ failure message");
+  assert.equal(
+    wFail.discord.botPosts()[1].content,
+    "❌ Codex's turn failed: rate limited after 3 attempts — no tools ran, nothing was changed; resend or hand off. Newer messages for Codex wait behind it until a person resolves it.",
+  );
+  assert.equal(wFail.discord.botPosts()[1].message_reference?.message_id, wFail.discord.botPosts()[0].id);
+  assertNoLeaks(wFail.discord.botPosts()[1].content);
+
+  // 2b. Same-ID item flips to status "failed" (attempt 3) one step BEFORE run.status flips to "failed"
+  const wRace = world();
+  await wRace.bot.accept(wRace.discord.userSays("in-place terminal race"));
+  await wRace.step();
+  const tidRace = wRace.thread();
+  const thRace = wRace.t3.threads.get(tidRace)!;
+  const runRace = wRace.lastRun();
+  const raceItem = {
+    id: "retry-race-same", type: "error", title: "Provider retry", status: "running", runId: runRace.runId,
+    createdAt: new Date(wRace.now()).toISOString(), updatedAt: new Date(wRace.now()).toISOString(),
+    failure: { class: "capacity" }, retry: { attempt: 1, maxAttempts: 3 },
+  };
+  thRace.turnItems.push(raceItem);
+  await wRace.step();
+  assert.equal(wRace.discord.botPosts().length, 1);
+
+  // Item flips to failed with attempt 3 while run is still "running" -> must NOT emit premature "✅ retry wait is over"
+  wRace.tick(60_000);
+  raceItem.title = "Provider error";
+  raceItem.status = "failed";
+  raceItem.retry = { attempt: 3, maxAttempts: 3 };
+  raceItem.updatedAt = new Date(wRace.now()).toISOString();
+  await wRace.step();
+  assert.equal(wRace.discord.botPosts().length, 1, "waits for run to reach terminal status instead of posting premature ✅");
+
+  // Next tick: run flips to failed -> emits ONE combined ❌ with final attempt 3
+  wRace.t3.fail(tidRace, runRace.runId);
+  await wRace.step();
+  await wRace.step();
+  assert.equal(wRace.discord.botPosts().length, 2);
+  assert.equal(
+    wRace.discord.botPosts()[1].content,
+    "❌ Codex's turn failed: model at capacity after 3 attempts — no tools ran, nothing was changed; resend or hand off. Newer messages for Codex wait behind it until a person resolves it.",
+  );
+});

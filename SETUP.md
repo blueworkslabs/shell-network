@@ -140,8 +140,8 @@ were not verified by this subscription trial.
 
 Use the existing agent workspace as the t3 project root. Add `GEMINI.md` there
 with Antigravity `@[label](path)` includes of the existing persona files, rather
-than maintaining a second persona (bare `@FILE.md` lines are passed literally
-and not expanded). Keep the expanded `GEMINI.md` under Antigravity's 24,000-byte
+than maintaining a second persona (bare `@FILE.md` references resolve to file
+paths without inlining their contents). Keep the expanded `GEMINI.md` under Antigravity's 24,000-byte
 per-rule cap so nothing gets truncated on turn 1. Verified automatic
 `GEMINI.md` loading and inline expansion with:
 

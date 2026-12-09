@@ -139,15 +139,18 @@ were not verified by this subscription trial.
 ### Persona, Discord and memory
 
 Use the existing agent workspace as the t3 project root. Add `GEMINI.md` there
-with imports of the existing persona files, rather than maintaining a second
-persona. The trial verified automatic `GEMINI.md` loading with:
+with Antigravity `@[label](path)` includes of the existing persona files, rather
+than maintaining a second persona (bare `@FILE.md` references resolve to file
+paths without inlining their contents). Keep the expanded `GEMINI.md` under Antigravity's 24,000-byte
+per-rule cap so nothing gets truncated on turn 1. Verified automatic
+`GEMINI.md` loading and inline expansion with:
 
 ```markdown
-@CREW.md
-@SOUL.md
-@IDENTITY.md
-@USER.md
-@MEMORY.md
+@[CREW](CREW.md)
+@[SOUL](SOUL.md)
+@[IDENTITY](IDENTITY.md)
+@[USER](USER.md)
+@[MEMORY](MEMORY.md)
 ```
 
 Configure the `discord` stdio MCP server in **this instance's private Antigravity

@@ -183,10 +183,14 @@ for (const [i, channelId] of conversations.entries()) {
   const conversationKey = keys[i];
   const dm = dmChannels.has(channelId);
   const botRoleId = dm ? null : await managedRole({ discord, channelId, botUserId: cfg.id, log });
-  const channelName = dm ? "dm" : await discord.getChannel(channelId).then((c) => c.name ?? channelId, () => channelId);
+  const resolvedName = dm ? null : await discord.getChannel(channelId).then((c) => (typeof c.name === "string" && c.name.trim() ? c.name.trim() : null), () => null);
+  const channelName = dm ? "dm" : (resolvedName ?? channelId);
+  const channelNameResolved = dm || resolvedName !== null;
   if (!dm) parentChannels.set(channelId, { name: channelName, botRoleId });
   bots.push(makeBot({
-    name: cfg.name, conversationKey, channelId, channelName, threadLabel: `${cfg.name} #${channelName}`, botUserId: cfg.id, botRoleId, projectId, modelSelection,
+    name: cfg.name, conversationKey, channelId, channelName, channelNameResolved,
+    ...(dm ? {} : { onChannelNameChange: (nextName) => { const entry = parentChannels.get(channelId); if (entry) entry.name = nextName; } }),
+    threadLabel: `${cfg.name} #${channelName}`, botUserId: cfg.id, botRoleId, projectId, modelSelection,
     allowedAuthors: dm ? dms.filter((d) => d.channelId === channelId).map((d) => d.userId) : allowedAuthors, allowedBots: crew.allowedBots, exchangeCap: crew.exchangeCap, silentFeedback: crew.silentFeedback, t3AppLabel: crew.t3AppLabel, longToolStuckMs: crew.longToolStuckMs, codexLogPath, attachmentsDir, inboxDir, approvalOwnerId: dm ? null : approvalOwnerId, dm, notesRoot, startedAt: START_MS, version: VERSION,
     ...(dm ? {} : { activeThreads: () => threads?.activeThreadsFor(channelId) ?? [] }),
     buffer, t3: t3Adapter({ mcp, policy: policyFor(conversationKey), log: mcpLog, projectionTokenPath: PUSH_TOKEN_PATH, approval: dm ? undefined : approvalFor(conversationKey) }), discord, log, session,

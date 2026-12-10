@@ -7,6 +7,7 @@ import { makeBot } from "../lib/bot.ts";
 import { conversationKeyFor } from "../lib/bots.ts";
 import { BUFFER_SCHEMA_VERSION, openBuffer } from "../lib/buffer.ts";
 import { memoryLog } from "../lib/log.ts";
+import { gatewayDispatch } from "../lib/startup.ts";
 import { makeThreadManager, type ThreadRecord } from "../lib/threads.ts";
 import { openToolDb } from "../lib/tooldb.ts";
 import { makeTools, ToolError } from "../lib/tools.ts";
@@ -184,4 +185,265 @@ test("DISCORD READ after (#98): forward paging strictly after snowflake, respect
   assert.throws(() => tools.read({ channel: CH_A, before: ids[4], after: ids[0] }), ToolError);
   // Malformed after is refused
   assert.throws(() => tools.read({ channel: CH_A, after: "not-a-snowflake" }), ToolError);
+});
+
+test("CHANNEL NAME REFRESH (#121): CHANNEL_UPDATE and GUILD_CREATE update channelName, parentChannels, headers, /status, and discord_channels live without redundant writes", async () => {
+  const path = join(tempDir("chan-rename-"), "buffer.db");
+  let clock = 1_792_700_000_000;
+  const now = () => clock;
+  const t3 = fakeT3();
+  const discord = fakeDiscord({ channelId: CH_A, botUserId: GEM, now });
+  const log = memoryLog();
+  const buffer = openTempBuffer(path, { now });
+
+  // Count tool_config writes to prove unchanged/repeated updates are no-ops
+  let toolConfigWrites = 0;
+  const origSetToolConfig = buffer.setToolConfig.bind(buffer);
+  buffer.setToolConfig = (...args) => { toolConfigWrites++; return origSetToolConfig(...args); };
+
+  const parentChannels = new Map([[CH_A, { name: CH_A, botRoleId: null as string | null }]]);
+  const botA = makeBot({
+    name: "Gem", conversationKey: conversationKeyFor("gem", CH_A), channelId: CH_A,
+    channelName: CH_A, channelNameResolved: false,
+    onChannelNameChange: (next) => { const entry = parentChannels.get(CH_A); if (entry) entry.name = next; },
+    threadLabel: `Gem #${CH_A}`,
+    botUserId: GEM, allowedAuthors: [HUMAN_ID], allowedBots: [],
+    projectId: "proj-gem", modelSelection: { instanceId: "g", model: "m" },
+    buffer, t3, discord, log, now, session: () => "s1",
+  });
+  botA.initWatermark(clock - 60_000);
+
+  // DM and thread bots must treat setChannelName as a no-op
+  const botDm = makeBot({
+    name: "Gem", conversationKey: conversationKeyFor("gem", DM_CH), channelId: DM_CH, channelName: "dm", dm: true,
+    botUserId: GEM, allowedAuthors: [HUMAN_ID], allowedBots: [],
+    projectId: "proj-gem", modelSelection: { instanceId: "g", model: "m" },
+    buffer, t3, discord, log, now, session: () => "s1",
+  });
+  botDm.initWatermark(clock - 60_000);
+
+  const tools = makeTools(track(openToolDb(path)), "gem", { now });
+  const dispatch = gatewayDispatch({ bot: botA, channelId: CH_A, nudge: () => {}, log });
+  const writesBefore = toolConfigWrites;
+
+  // 1. Initial startup fallback shows raw channelId
+  assert.deepEqual(
+    (tools.channels().structuredContent as { channels: unknown[] }).channels,
+    [{ id: CH_A, kind: "channel", name: CH_A }, { id: DM_CH, kind: "dm" }],
+  );
+
+  // 2. GUILD_CREATE recovers the real name and marks resolved (no REST getChannel needed)
+  let getChannelCalls = 0;
+  const origGetChannel = discord.getChannel.bind(discord);
+  discord.getChannel = async (id) => { getChannelCalls++; return origGetChannel(id); };
+
+  dispatch("GUILD_CREATE", { id: GUILD, channels: [{ id: CH_B, name: "other" }, { id: CH_A, name: "project-lab" }] });
+  assert.equal(toolConfigWrites, writesBefore + 1, "one tool_config write on recovery");
+  assert.equal(parentChannels.get(CH_A)!.name, "project-lab");
+  assert.match(await botA.status(), /\*\*Gem\*\* in #project-lab/);
+  assert.deepEqual(
+    (tools.channels().structuredContent as { channels: unknown[] }).channels,
+    [{ id: CH_A, kind: "channel", name: "project-lab" }, { id: DM_CH, kind: "dm" }],
+  );
+
+  // Already resolved: inbound accept and backfill must NOT call getChannel
+  await botA.accept(discord.userSays("hello", { channel: CH_A, mention: true }));
+  await botA.step();
+  assert.equal(getChannelCalls, 0, "no REST retry once GUILD_CREATE resolved the name");
+  assert.match(t3.sends()[0].message!, /\[Discord channel: #project-lab \(id 100000000000000098\)/);
+  const launchedTitle = t3.calls.find((c) => c.tool === "launch")?.title ?? "";
+  assert.match(launchedTitle, /^Gem #project-lab /);
+
+  // 3. Repeated/unchanged/empty updates and DM/thread calls do NOT trigger extra tool_config writes
+  const writesAfterRecover = toolConfigWrites;
+  dispatch("CHANNEL_UPDATE", { id: CH_A, name: "project-lab" });
+  dispatch("CHANNEL_UPDATE", { id: CH_A, name: "   " });
+  dispatch("CHANNEL_UPDATE", { id: CH_B, name: "wrong-channel" });
+  assert.equal(botA.setChannelName("project-lab"), false);
+  assert.equal(botA.setChannelName(""), false);
+  assert.equal(botDm.setChannelName("hacked-dm"), false);
+  assert.equal(toolConfigWrites, writesAfterRecover, "no redundant tool_config writes on unchanged/empty/DM updates");
+
+  // 4. Live rename via CHANNEL_UPDATE updates channelName, parentChannels, headers, /status, and discord_channels
+  dispatch("CHANNEL_UPDATE", { id: CH_A, name: "lab-v2" });
+  assert.equal(toolConfigWrites, writesAfterRecover + 1);
+  assert.equal(parentChannels.get(CH_A)!.name, "lab-v2");
+  assert.match(await botA.status(), /\*\*Gem\*\* in #lab-v2/);
+  assert.deepEqual(
+    (tools.channels().structuredContent as { channels: unknown[] }).channels,
+    [{ id: CH_A, kind: "channel", name: "lab-v2" }, { id: DM_CH, kind: "dm" }],
+  );
+
+  // Newly activated Discord thread inherits the updated parentChannels name
+  let createdThreadBot: ReturnType<typeof makeBot> | null = null;
+  const threads = makeThreadManager({
+    botKey: "gem", botName: "Gem", botUserId: GEM, parentChannels,
+    allowedAuthors: [HUMAN_ID], allowedBots: [], buffer, discord, nudge: () => {}, log, now,
+    createBot: (record: ThreadRecord, botRoleId: string | null) => {
+      createdThreadBot = makeBot({
+        name: "Gem", conversationKey: conversationKeyFor("gem", record.threadId), channelId: record.threadId,
+        channelName: record.name, threadLabel: `Gem #${record.parentName} / ${record.name}`,
+        botUserId: GEM, botRoleId, allowedAuthors: [HUMAN_ID], allowedBots: [],
+        projectId: "proj-gem", modelSelection: { instanceId: "g", model: "m" },
+        threadContext: { parentId: record.parentId, parentName: record.parentName, threadName: record.name, isPrivate: record.type === 12, starter: record.starter ?? null },
+        buffer, t3, discord, log, now, session: () => "s1",
+      });
+      return createdThreadBot;
+    },
+  });
+  discord.threads.set(PUB_TH, { id: PUB_TH, parent_id: CH_A, name: "thread-after-rename", type: 11, thread_metadata: { archived: false } });
+  await threads.onDispatch("MESSAGE_CREATE", discord.userSays("hi in thread", { channel: PUB_TH, guildId: GUILD }));
+  assert.equal(createdThreadBot!.setChannelName("ignored-thread-rename"), false, "thread bot ignores setChannelName");
+  assert.deepEqual(
+    (tools.channels().structuredContent as { channels: unknown[] }).channels,
+    [
+      { id: CH_A, kind: "channel", name: "lab-v2" },
+      { id: DM_CH, kind: "dm" },
+      { id: PUB_TH, kind: "thread", name: "thread-after-rename", parentId: CH_A, parentName: "lab-v2" },
+    ],
+  );
+
+  // Follow-up batch in parent channel reflects renamed channel in prompt header
+  t3.complete(buffer.kvGet(`${conversationKeyFor("gem", CH_A)}:threadId`)!, t3.threads.values().next().value!.runs[0].runId, "done");
+  await botA.step();
+  await botA.accept(discord.userSays("second turn", { channel: CH_A, mention: true }));
+  await botA.step();
+  assert.match(t3.sends()[1].message!, /\[Discord channel: #lab-v2 \(id 100000000000000098\)/);
+});
+
+test("LAZY CHANNEL NAME RECOVERY (#121): startup fallback recovers via getChannel on backfill or inbound activity and stops retrying once resolved", async () => {
+  // Case A: recovery on successful catch-up (backfill)
+  {
+    const path = join(tempDir("chan-lazy-bf-"), "buffer.db");
+    let clock = 1_792_700_000_000;
+    const now = () => clock;
+    const t3 = fakeT3();
+    const discord = fakeDiscord({ channelId: CH_A, botUserId: GEM, now });
+    const log = memoryLog();
+    const buffer = openTempBuffer(path, { now });
+
+    let getChannelCalls = 0;
+    let canRead = false;
+    discord.getChannel = async (id) => {
+      getChannelCalls++;
+      if (!canRead) throw Object.assign(new Error("Missing Access"), { status: 403, code: 50001 });
+      return { id, name: "recovered-backfill", type: 0, guild_id: GUILD };
+    };
+
+    const parentChannels = new Map([[CH_A, { name: CH_A, botRoleId: null as string | null }]]);
+    const bot = makeBot({
+      name: "Gem", conversationKey: conversationKeyFor("gem", CH_A), channelId: CH_A,
+      channelName: CH_A, channelNameResolved: false,
+      onChannelNameChange: (next) => { const entry = parentChannels.get(CH_A); if (entry) entry.name = next; },
+      botUserId: GEM, allowedAuthors: [HUMAN_ID], allowedBots: [],
+      projectId: "proj-gem", modelSelection: { instanceId: "g", model: "m" },
+      buffer, t3, discord, log, now, session: () => "s1",
+    });
+    bot.initWatermark(clock - 60_000);
+    const tools = makeTools(track(openToolDb(path)), "gem", { now });
+
+    // First backfill while getChannel still fails -> stays on fallback without throwing
+    await bot.backfill();
+    assert.equal(getChannelCalls, 1);
+    assert.deepEqual((tools.channels().structuredContent as { channels: unknown[] }).channels, [{ id: CH_A, kind: "channel", name: CH_A }]);
+
+    // Permissions granted -> next backfill recovers real name and publishes tool_config
+    canRead = true;
+    await bot.backfill();
+    assert.equal(getChannelCalls, 2);
+    assert.equal(parentChannels.get(CH_A)!.name, "recovered-backfill");
+    assert.deepEqual((tools.channels().structuredContent as { channels: unknown[] }).channels, [{ id: CH_A, kind: "channel", name: "recovered-backfill" }]);
+
+    // Subsequent backfill and inbound message must NOT call getChannel again
+    await bot.backfill();
+    await bot.accept(discord.userSays("ping", { channel: CH_A, mention: false }));
+    assert.equal(getChannelCalls, 2, "no further getChannel calls once resolved");
+  }
+
+  // Case B: recovery on inbound message activity (even an unmentioned message)
+  {
+    const path = join(tempDir("chan-lazy-in-"), "buffer.db");
+    let clock = 1_792_700_000_000;
+    const now = () => clock;
+    const t3 = fakeT3();
+    const discord = fakeDiscord({ channelId: CH_A, botUserId: GEM, now });
+    const log = memoryLog();
+    const buffer = openTempBuffer(path, { now });
+
+    let getChannelCalls = 0;
+    discord.getChannel = async (id) => {
+      getChannelCalls++;
+      return { id, name: "recovered-inbound", type: 0, guild_id: GUILD };
+    };
+
+    const bot = makeBot({
+      name: "Gem", conversationKey: conversationKeyFor("gem", CH_A), channelId: CH_A,
+      channelName: CH_A, channelNameResolved: false,
+      botUserId: GEM, allowedAuthors: [HUMAN_ID], allowedBots: [],
+      projectId: "proj-gem", modelSelection: { instanceId: "g", model: "m" },
+      buffer, t3, discord, log, now, session: () => "s1",
+    });
+    bot.initWatermark(clock - 60_000);
+    const tools = makeTools(track(openToolDb(path)), "gem", { now });
+
+    await bot.accept(discord.userSays("chatter without mention", { channel: CH_A, mention: false }));
+    assert.equal(getChannelCalls, 1);
+    assert.deepEqual((tools.channels().structuredContent as { channels: unknown[] }).channels, [{ id: CH_A, kind: "channel", name: "recovered-inbound" }]);
+
+    // Second inbound message does not retry getChannel
+    await bot.accept(discord.userSays("more chatter", { channel: CH_A, mention: false }));
+    assert.equal(getChannelCalls, 1);
+  }
+
+  // Case C: gateway rename arriving while fallback getChannel is in flight must not be overwritten by the stale REST response
+  {
+    const path = join(tempDir("chan-lazy-race-"), "buffer.db");
+    let clock = 1_792_700_000_000;
+    const now = () => clock;
+    const t3 = fakeT3();
+    const discord = fakeDiscord({ channelId: CH_A, botUserId: GEM, now });
+    const log = memoryLog();
+    const buffer = openTempBuffer(path, { now });
+
+    let getChannelCalls = 0;
+    let resolveRest!: (ch: { id: string; name: string; type: number; guild_id: string }) => void;
+    discord.getChannel = () => {
+      getChannelCalls++;
+      return new Promise((resolve) => { resolveRest = resolve; });
+    };
+
+    const parentChannels = new Map([[CH_A, { name: CH_A, botRoleId: null as string | null }]]);
+    const bot = makeBot({
+      name: "Gem", conversationKey: conversationKeyFor("gem", CH_A), channelId: CH_A,
+      channelName: CH_A, channelNameResolved: false,
+      onChannelNameChange: (next) => { const entry = parentChannels.get(CH_A); if (entry) entry.name = next; },
+      botUserId: GEM, allowedAuthors: [HUMAN_ID], allowedBots: [],
+      projectId: "proj-gem", modelSelection: { instanceId: "g", model: "m" },
+      buffer, t3, discord, log, now, session: () => "s1",
+    });
+    bot.initWatermark(clock - 60_000);
+    const tools = makeTools(track(openToolDb(path)), "gem", { now });
+    const dispatch = gatewayDispatch({ bot, channelId: CH_A, nudge: () => {}, log });
+
+    // Start inbound accept -> triggers in-flight REST fallback
+    const pendingAccept = bot.accept(discord.userSays("first", { channel: CH_A, mention: false }));
+    assert.equal(getChannelCalls, 1);
+
+    // Gateway delivers newer rename while REST lookup is still pending
+    dispatch("CHANNEL_UPDATE", { id: CH_A, name: "new-name" });
+    assert.match(await bot.status(), /\*\*Gem\*\* in #new-name/);
+
+    // Older REST response resolves late -> must be ignored so newer gateway name survives
+    resolveRest({ id: CH_A, name: "old-name", type: 0, guild_id: GUILD });
+    await pendingAccept;
+
+    assert.equal(parentChannels.get(CH_A)!.name, "new-name");
+    assert.match(await bot.status(), /\*\*Gem\*\* in #new-name/);
+    assert.deepEqual((tools.channels().structuredContent as { channels: unknown[] }).channels, [{ id: CH_A, kind: "channel", name: "new-name" }]);
+
+    // Subsequent inbound message keeps #new-name and does not retry getChannel
+    await bot.accept(discord.userSays("second", { channel: CH_A, mention: false }));
+    assert.equal(getChannelCalls, 1);
+    assert.match(await bot.status(), /\*\*Gem\*\* in #new-name/);
+  }
 });

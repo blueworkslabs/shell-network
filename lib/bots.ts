@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { DEFAULT_T3_APP_LABEL } from "./stuck.ts";
+import { DEFAULT_LONG_TOOL_STUCK_MS, DEFAULT_T3_APP_LABEL } from "./stuck.ts";
 import type { ModelOptions, ModelSelection } from "./types.ts";
 
 // One conversation per bot and channel: its buffer rows, kv prefix, t3 thread, outbox and tool config.
@@ -71,11 +71,20 @@ export function bridgeConfig(env: Record<string, string | undefined>) {
     }
     t3AppLabel = trimmed;
   }
+  const rawLongToolStuck = env.BRIDGE_LONG_TOOL_STUCK_MS?.trim();
+  let longToolStuckMs = DEFAULT_LONG_TOOL_STUCK_MS;
+  if (rawLongToolStuck !== undefined && rawLongToolStuck !== "") {
+    if (!/^[1-9]\d{0,9}$/.test(rawLongToolStuck)) {
+      throw new Error("BRIDGE_LONG_TOOL_STUCK_MS: a positive integer in milliseconds");
+    }
+    longToolStuckMs = Number(rawLongToolStuck);
+  }
   return {
     bot: self as BotConfig,
     allowedBots: members.filter((m) => m.key !== key).map(({ id, name, instanceId }) => ({ id, name, ...(!instanceId ? { talkOnly: true } : {}) })),
     exchangeCap: Number(cap),
     silentFeedback: silent as SilentFeedback,
     t3AppLabel,
+    longToolStuckMs,
   };
 }

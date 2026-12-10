@@ -366,6 +366,13 @@ a timing SLA. No bridge code change was required.
   the shared log; failing closed with `(no reason logged)` when attribution, the log, or a matching warning is
   unavailable). Both go out through the outbox with no mentions (revalidating any unsent queued alert after a restart
   so resolved episodes are withdrawn) and never inject into the running t3 thread.
+- **Long-running open tool items** (`lib/stuck.ts`, #119): while a live `sent` run has an open tool/process item
+  (`command_execution`, `subagent`, `mcp_tool_call`, etc.), the bridge suppresses the generic 30-minute `sent` stuck
+  alert (which stays unchanged when there is no live run or no progress) and posts one informational `⏳` notice at
+  30 minutes naming only the mapped tool kind and start time (never raw titles, paths, arguments, or command text).
+  Because t3 does not update an open tool item's `updatedAt` while output streams, a real `⚠️ Stuck, needs help` alert
+  fires once the same item has stayed open past a longer configurable limit (`BRIDGE_LONG_TOOL_STUCK_MS`, default 2 h),
+  with the usual no-mention outbox path, restart withdrawal, and `✅` reply clear when the tool or turn finishes.
 - **Watchdog**: findings need the same condition in two snapshots at least 60 s apart.
   - Held queue: `queue.resume`, up to 3 times, 2 min apart, then a notice.
   - Every action is recorded before it is taken.

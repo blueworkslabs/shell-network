@@ -394,4 +394,56 @@ test("LAZY CHANNEL NAME RECOVERY (#121): startup fallback recovers via getChanne
     await bot.accept(discord.userSays("more chatter", { channel: CH_A, mention: false }));
     assert.equal(getChannelCalls, 1);
   }
+
+  // Case C: gateway rename arriving while fallback getChannel is in flight must not be overwritten by the stale REST response
+  {
+    const path = join(tempDir("chan-lazy-race-"), "buffer.db");
+    let clock = 1_792_700_000_000;
+    const now = () => clock;
+    const t3 = fakeT3();
+    const discord = fakeDiscord({ channelId: CH_A, botUserId: GEM, now });
+    const log = memoryLog();
+    const buffer = openTempBuffer(path, { now });
+
+    let getChannelCalls = 0;
+    let resolveRest!: (ch: { id: string; name: string; type: number; guild_id: string }) => void;
+    discord.getChannel = () => {
+      getChannelCalls++;
+      return new Promise((resolve) => { resolveRest = resolve; });
+    };
+
+    const parentChannels = new Map([[CH_A, { name: CH_A, botRoleId: null as string | null }]]);
+    const bot = makeBot({
+      name: "Gem", conversationKey: conversationKeyFor("gem", CH_A), channelId: CH_A,
+      channelName: CH_A, channelNameResolved: false,
+      onChannelNameChange: (next) => { const entry = parentChannels.get(CH_A); if (entry) entry.name = next; },
+      botUserId: GEM, allowedAuthors: [HUMAN_ID], allowedBots: [],
+      projectId: "proj-gem", modelSelection: { instanceId: "g", model: "m" },
+      buffer, t3, discord, log, now, session: () => "s1",
+    });
+    bot.initWatermark(clock - 60_000);
+    const tools = makeTools(track(openToolDb(path)), "gem", { now });
+    const dispatch = gatewayDispatch({ bot, channelId: CH_A, nudge: () => {}, log });
+
+    // Start inbound accept -> triggers in-flight REST fallback
+    const pendingAccept = bot.accept(discord.userSays("first", { channel: CH_A, mention: false }));
+    assert.equal(getChannelCalls, 1);
+
+    // Gateway delivers newer rename while REST lookup is still pending
+    dispatch("CHANNEL_UPDATE", { id: CH_A, name: "new-name" });
+    assert.match(await bot.status(), /\*\*Gem\*\* in #new-name/);
+
+    // Older REST response resolves late -> must be ignored so newer gateway name survives
+    resolveRest({ id: CH_A, name: "old-name", type: 0, guild_id: GUILD });
+    await pendingAccept;
+
+    assert.equal(parentChannels.get(CH_A)!.name, "new-name");
+    assert.match(await bot.status(), /\*\*Gem\*\* in #new-name/);
+    assert.deepEqual((tools.channels().structuredContent as { channels: unknown[] }).channels, [{ id: CH_A, kind: "channel", name: "new-name" }]);
+
+    // Subsequent inbound message keeps #new-name and does not retry getChannel
+    await bot.accept(discord.userSays("second", { channel: CH_A, mention: false }));
+    assert.equal(getChannelCalls, 1);
+    assert.match(await bot.status(), /\*\*Gem\*\* in #new-name/);
+  }
 });

@@ -352,6 +352,7 @@ export function makeBot({ name, conversationKey, channelId, channelName, channel
     resolveNameInFlight = (async () => {
       try {
         const ch = await discord.getChannel(channelId);
+        if (nameResolved) return;
         const resolved = typeof ch?.name === "string" ? ch.name.trim() : "";
         if (resolved) setChannelName(resolved);
       } catch (e) {

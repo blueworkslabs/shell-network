@@ -308,7 +308,7 @@ test("CHANNEL NAME REFRESH (#121): CHANNEL_UPDATE and GUILD_CREATE update channe
   await botA.step();
   await botA.accept(discord.userSays("second turn", { channel: CH_A, mention: true }));
   await botA.step();
-  assert.match(t3.sends()[1].message!, /\[Discord channel: #lab-v2 \(id 100000000000000098\)/);
+  assert.match(t3.sends()[1].message!, /\[#lab-v2 \| 100000000000000098\]/);
 });
 
 test("LAZY CHANNEL NAME RECOVERY (#121): startup fallback recovers via getChannel on backfill or inbound activity and stops retrying once resolved", async () => {

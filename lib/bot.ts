@@ -1196,7 +1196,7 @@ export function makeBot({ name, conversationKey, channelId, channelName, channel
   // If a previously closed Discord thread is later unarchived and mentioned again, start a fresh session cleanly.
   function reopen(): void {
     const dropped = buffer.atomically(() => {
-      for (const k of ["threadClosing", "threadClosed", "threadIntro", "threadTitle", "watermark", "headerSince", "reset", "stop", "closeJobs", "resetAlert", "threadAlert", "pendingReqAlert", "providerRetryAlert", "silentTurnAlert", "longToolAlert"]) {
+      for (const k of ["threadClosing", "threadClosed", "threadIntro", "hintSent", "threadTitle", "watermark", "headerSince", "reset", "stop", "closeJobs", "resetAlert", "threadAlert", "pendingReqAlert", "providerRetryAlert", "silentTurnAlert", "longToolAlert"]) {
         buffer.kvDelete(K(k));
       }
       return buffer.purgeClosedConversation(conversationKey);
@@ -2694,7 +2694,10 @@ export function makeBot({ name, conversationKey, channelId, channelName, channel
   // `headerMaxChars` in total (the oldest line that does not mention this bot dropped first, then the oldest). Runs inside createBatch's transaction; advances the marker.
   // mentions of this bot and of the crew bots as @Name (other mentions stay as they are)
   const named = (text: string) => text.replace(/<@!?(\d+)>/g, (all, id: string) => (id === state.botUserId ? `@${name}` : bots.has(id) ? `@${bots.get(id)}` : all));
-  function unreadHeader(rows: InboundRow[], until?: BatchLimit): string {
+  const crewFingerprint = JSON.stringify(
+    [...bots.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)),
+  );
+  function unreadHeader(threadId: string, rows: InboundRow[], until?: BatchLimit): string {
     const since = buffer.kvGet(K("headerSince"));
     headerFrom = since;
     // Bounded read: at most `headerMaxMessages` lines can be shown, and lines are dropped oldest unaddressed first, then
@@ -2702,7 +2705,8 @@ export function makeBot({ name, conversationKey, channelId, channelName, channel
     const win = buffer.channelWindow(since, { selfId: state.botUserId, excludeIds: rows.map((r) => r.source_message_id), addressedId: state.botUserId, limit: headerMaxMessages, channelId, until, authors: [...allowed].filter((a): a is string => typeof a === "string").concat([...bots.keys()]) });
     const newest = [...(win.newestId ? [win.newestId] : []), ...rows.map((r) => r.source_message_id)].sort((a, b) => byId({ id: a }, { id: b })).at(-1);
     if (newest) buffer.kvSet(K("headerSince"), newest);
-    // which channel this conversation is (the Discord tool needs it on every call), then how to address the crew
+    // Emit the full channel/thread tool hint and single-line crew list once per t3 thread (and whenever the crew list
+    // changes across restarts); emit a terse single-line channel/thread tag on subsequent batches (#120).
     const fresh = buffer.kvGet(K("fresh")) ? `${FRESH_SESSION_TEXT}\n` : "";
     if (fresh) buffer.kvDelete(K("fresh")); // inside createBatch's transaction: the first batch of the fresh thread carries it
     let threadIntro = "";
@@ -2714,10 +2718,23 @@ export function makeBot({ name, conversationKey, channelId, channelName, channel
       }
       threadIntro = introLines.join("\n") + "\n";
     }
-    const hint = [threadContext
-      ? `[Discord thread: "${threadContext.threadName}" in #${threadContext.parentName} (id ${channelId}); pass this id as \`channel\` to the Discord tools.]`
-      : `[Discord channel: #${currentChannelName ?? channelId} (id ${channelId}); pass this id as \`channel\` to the Discord tools.]`,
-      ...[...bots].map(([id, n]) => `[To address ${n}, write <@${id}>.]`)];
+    let prevHint: { threadId?: string; crew?: string } | null = null;
+    const prevHintRaw = buffer.kvGet(K("hintSent"));
+    if (prevHintRaw) { try { prevHint = JSON.parse(prevHintRaw) as { threadId?: string; crew?: string }; } catch {} }
+    const needFullHint = !prevHint || prevHint.threadId !== threadId || prevHint.crew !== crewFingerprint;
+    if (needFullHint) buffer.kvSet(K("hintSent"), JSON.stringify({ threadId, crew: crewFingerprint }));
+    const hint = needFullHint
+      ? [
+          threadContext
+            ? `[Discord thread: "${threadContext.threadName}" in #${threadContext.parentName} (id ${channelId}); pass this id as \`channel\` to the Discord tools.]`
+            : `[Discord channel: #${currentChannelName ?? channelId} (id ${channelId}); pass this id as \`channel\` to the Discord tools.]`,
+          ...(bots.size ? [`[Crew: ${[...bots].map(([id, n]) => `${n} <@${id}>`).join(", ")}]`] : []),
+        ]
+      : [
+          threadContext
+            ? `[#${threadContext.parentName} / "${threadContext.threadName}" | ${channelId}]`
+            : `[#${currentChannelName ?? channelId} | ${channelId}]`,
+        ];
     const toEntry = (addressed: boolean) => (m: { id: string; author_name: string; content: string }) => {
       const prefix = `${m.author_name}: `;
       const body = named(m.content).replace(/\s+/g, " ").trim();
@@ -2808,7 +2825,7 @@ export function makeBot({ name, conversationKey, channelId, channelName, channel
     const bound = buffer.kvGet(K("threadId"));
     if (!bound) {
       const dropped = buffer.atomically(() => {
-        for (const k of ["watermark", "headerSince", "threadTitle", "reset", "stop", "closeJobs", "resetAlert", "threadAlert", "pendingReqAlert", "providerRetryAlert", "silentTurnAlert", "longToolAlert"]) buffer.kvDelete(K(k));
+        for (const k of ["watermark", "headerSince", "hintSent", "threadTitle", "reset", "stop", "closeJobs", "resetAlert", "threadAlert", "pendingReqAlert", "providerRetryAlert", "silentTurnAlert", "longToolAlert"]) buffer.kvDelete(K(k));
         for (const r of buffer.kvWithPrefix(APPROVAL_CONFIRM_PREFIX)) buffer.kvDelete(r.key);
         buffer.kvSet(K("threadClosed"), "1");
         return buffer.purgeClosedConversation(conversationKey);
@@ -2888,7 +2905,7 @@ export function makeBot({ name, conversationKey, channelId, channelName, channel
       if (!list.some((a) => a.threadId === bound)) list.push({ threadId: bound, title: title ?? null, resetMessageId: "thread-close" });
       buffer.kvSet(K("archived"), JSON.stringify(list));
       buffer.kvDelete(K("threadId"));
-      for (const k of ["watermark", "headerSince", "threadTitle", "reset", "stop", "closeJobs", "resetAlert", "threadAlert", "pendingReqAlert", "providerRetryAlert", "silentTurnAlert", "longToolAlert"]) buffer.kvDelete(K(k));
+      for (const k of ["watermark", "headerSince", "hintSent", "threadTitle", "reset", "stop", "closeJobs", "resetAlert", "threadAlert", "pendingReqAlert", "providerRetryAlert", "silentTurnAlert", "longToolAlert"]) buffer.kvDelete(K(k));
       for (const r of buffer.kvWithPrefix(APPROVAL_CONFIRM_PREFIX)) buffer.kvDelete(r.key);
       buffer.kvSet(K("threadClosed"), "1");
       return buffer.purgeClosedConversation(conversationKey);
@@ -3058,7 +3075,7 @@ export function makeBot({ name, conversationKey, channelId, channelName, channel
     if (!gateOpen()) return { phase: "catching-up" };
     if (busy || !buffer.buffered(conversationKey, reset.limit).length) return { phase: busy ? "busy" : "idle" };
     let inBatch = new Set<string>();
-    const b = buffer.createBatch(conversationKey, (rows) => { inBatch = new Set(rows.map((r) => r.source_message_id)); return unreadHeader(rows, reset.limit); }, reset.limit, (r) => withReplyContext(r, inBatch))!;
+    const b = buffer.createBatch(conversationKey, (rows) => { inBatch = new Set(rows.map((r) => r.source_message_id)); return unreadHeader(threadId, rows, reset.limit); }, reset.limit, (r) => withReplyContext(r, inBatch))!;
     await sendBatch(threadId, b);
     await typing();
     return { phase: "sent", batchId: b.id };

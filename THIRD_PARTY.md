@@ -22,7 +22,7 @@ exact versions are pinned in `package-lock.json`, and each package ships its own
 | tslib | 2.8.1 | 0BSD |
 | undici | 6.29.1 | MIT |
 | undici-types | 7.24.6 | MIT |
-| ws | 8.22.0 | MIT |
+| ws | 8.23.2 | MIT |
 
 ## Development only (`npm ci`)
 

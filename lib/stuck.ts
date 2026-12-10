@@ -45,6 +45,10 @@ export const DEFAULT_LIMITS_MS: StuckLimits = { resolved: 5 * 60_000, cancelled:
 export const DEFAULT_PENDING_REQUEST_ALERT_MS = 90_000;
 // Silent live turn alert threshold: 5 min with no open item and no blocking request (#115).
 export const DEFAULT_SILENT_TURN_ALERT_MS = 5 * 60_000;
+// Informational notice when a live run has an open tool/process item (#119).
+export const DEFAULT_LONG_TOOL_INFO_MS = 30 * 60_000;
+// Real stuck alert when the same open tool/process item stays open past this limit (#119).
+export const DEFAULT_LONG_TOOL_STUCK_MS = 2 * 60 * 60_000;
 export const DEFAULT_T3_APP_LABEL = "the t3 app";
 
 const LIVE_RUN_STATUSES = new Set(["preparing", "starting", "running", "waiting"]);
@@ -615,6 +619,143 @@ export function silentTurnClearText(
     return `${head}.`;
   }
   return `✅ ${label} is moving again.`;
+}
+
+// ---- Long-running open tool items (#119) ----
+// Fixed public labels by item.type only — never echo raw item titles, paths, arguments, or command text.
+const TOOL_TYPE_LABELS: Record<string, string> = {
+  command_execution: "a command",
+  file_change: "a file change",
+  file_read: "a file read",
+  file_search: "a file search",
+  web_search: "a web search",
+  mcp_tool_call: "an MCP tool",
+  subagent: "a subagent",
+  dynamic_tool: "a tool",
+  tool_call: "a tool",
+};
+const TOOL_TYPE_NOUNS: Record<string, string> = {
+  command_execution: "command",
+  file_change: "file change",
+  file_read: "file read",
+  file_search: "file search",
+  web_search: "web search",
+  mcp_tool_call: "MCP tool",
+  subagent: "subagent",
+  dynamic_tool: "tool",
+  tool_call: "tool",
+};
+
+export interface OpenToolItem {
+  runId: string;
+  itemKey: string;
+  type: string;
+  startedAtMs: number;
+  ageMs: number;
+}
+
+// Find the oldest currently open tool/process item on a live run (#119).
+// Returns null when the run is not live, has a pending blocking request (#108), or has no open tool item.
+// T3 does not update an open tool item's updatedAt while output streams (verified on live command_execution/subagent
+// items), so elapsed runtime is measured from the item's open start time (createdAt -> updatedAt -> run start).
+export function findOpenToolItem(
+  projection: Projection | null | undefined,
+  targetRunId: string | null | undefined,
+  nowMs: number,
+  { fallbackStartMs = null }: { fallbackStartMs?: number | null } = {},
+): OpenToolItem | null {
+  if (!projection || !targetRunId || !Array.isArray(projection.runs)) return null;
+  const run = projection.runs.find((r) => r?.id === targetRunId);
+  if (!run || !LIVE_RUN_STATUSES.has(run.status)) return null;
+  if (findBlockingRequest(projection, targetRunId) !== null) return null;
+
+  const runFallbackMs = parseIsoMs(run.workStartedAt)
+    ?? parseIsoMs(run.startedAt)
+    ?? parseIsoMs(run.requestedAt)
+    ?? (typeof fallbackStartMs === "number" && Number.isFinite(fallbackStartMs) ? fallbackStartMs : null);
+  const open: OpenToolItem[] = [];
+  for (const item of projection.turnItems ?? []) {
+    if (!item || item.runId !== targetRunId) continue;
+    if (!TOOL_ITEM_TYPES.has(item.type)) continue;
+    if (typeof item.status !== "string" || !OPEN_ITEM_STATUSES.has(item.status)) continue;
+    const startedAtMs = parseIsoMs(item.createdAt) ?? parseIsoMs(item.updatedAt) ?? runFallbackMs;
+    if (startedAtMs === null) continue;
+    const itemKey = typeof item.id === "string" && item.id ? item.id : `${item.type}:${startedAtMs}`;
+    open.push({
+      runId: targetRunId,
+      itemKey,
+      type: item.type,
+      startedAtMs,
+      ageMs: Math.max(0, nowMs - startedAtMs),
+    });
+  }
+  if (!open.length) return null;
+  open.sort((a, b) => a.startedAtMs - b.startedAtMs || (a.itemKey < b.itemKey ? -1 : a.itemKey > b.itemKey ? 1 : 0));
+  return open[0];
+}
+
+// True when a live run has an open real-progress item or completed/updated one within `limitMs` (#119).
+// Keeps the generic 30-min `sent` alert from firing immediately after a long tool finishes while the run wraps up.
+export function hasRecentLiveProgress(
+  projection: Projection | null | undefined,
+  targetRunId: string | null | undefined,
+  nowMs: number,
+  limitMs: number,
+): boolean {
+  if (!projection || !targetRunId || !Array.isArray(projection.runs)) return false;
+  const run = projection.runs.find((r) => r?.id === targetRunId);
+  if (!run || !LIVE_RUN_STATUSES.has(run.status)) return false;
+  for (const item of projection.turnItems ?? []) {
+    if (!item || item.runId !== targetRunId) continue;
+    if (!PROGRESS_ITEM_TYPES.has(item.type) && !isProviderRecoveredItem(item)) continue;
+    if (typeof item.status === "string" && OPEN_ITEM_STATUSES.has(item.status)) return true;
+    const ts = parseIsoMs(item.updatedAt) ?? parseIsoMs(item.createdAt);
+    if (ts !== null && nowMs - ts < limitMs) return true;
+  }
+  return false;
+}
+
+const formatUtcTime = (ms: number): string => `${new Date(ms).toISOString().slice(11, 16)} UTC`;
+const formatDuration = (ageMs: number): string => {
+  const mins = Math.max(1, Math.round(ageMs / 60_000));
+  if (mins < 60) return `${mins} min`;
+  const hours = Math.floor(mins / 60);
+  const rem = mins % 60;
+  return rem === 0 ? `${hours} h` : `${hours} h ${rem} min`;
+};
+
+export function longToolInfoText(
+  finding: Pick<OpenToolItem, "type" | "startedAtMs" | "ageMs">,
+  label: string,
+): string {
+  const toolLabel = TOOL_TYPE_LABELS[finding.type] ?? "a tool";
+  return `⏳ ${label} has been running ${toolLabel} for ${formatDuration(finding.ageMs)} (since ${formatUtcTime(finding.startedAtMs)}). Newer messages wait behind it.`;
+}
+
+export function longToolStuckText(
+  finding: Pick<OpenToolItem, "type" | "startedAtMs" | "ageMs">,
+  label: string,
+): string {
+  const toolLabel = TOOL_TYPE_LABELS[finding.type] ?? "a tool";
+  return `⚠️ Stuck, needs help: ${label} has been running ${toolLabel} for ${formatDuration(finding.ageMs)} (since ${formatUtcTime(finding.startedAtMs)}) without finishing. Newer messages for ${label} wait behind it.`;
+}
+
+export function longToolClearText(
+  stage: "info" | "stuck",
+  type: string,
+  runStatus: string | null | undefined,
+  label: string,
+): string {
+  const noun = TOOL_TYPE_NOUNS[type] ?? "tool";
+  if (stage === "stuck") {
+    if (runStatus === "completed") return `✅ The stuck alert above is over: ${label}'s turn finished.`;
+    if (runStatus && LIVE_RUN_STATUSES.has(runStatus)) return `✅ The stuck alert above is over: ${label}'s ${noun} finished and the turn is moving again.`;
+    if (runStatus && TERMINAL_STATUSES.has(runStatus)) return `✅ The stuck alert above is over: ${label}'s turn ended (${runStatus}).`;
+    return `✅ The stuck alert above is over: ${label}'s turn moved on.`;
+  }
+  if (runStatus === "completed") return `✅ ${label}'s turn finished.`;
+  if (runStatus && TERMINAL_STATUSES.has(runStatus)) return `✅ ${label}'s turn ended (${runStatus}).`;
+  return `✅ ${label}'s ${noun} finished; the turn is moving again.`;
 }
 
 export function stuckAlerts(batches: StuckBatch[], now: number, limits: StuckLimits = DEFAULT_LIMITS_MS, label?: string, opts?: StuckAlertsOptions): StuckAlert[] {

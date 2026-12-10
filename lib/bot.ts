@@ -29,8 +29,9 @@ import { attachmentLines, attachmentNames, readStaged, removeSaved, removeStaged
 import { handoffInput, type ScheduleHandoff } from "./schedule-handoff.ts";
 import { errText } from "./log.ts";
 import {
-  DEFAULT_LIMITS_MS, DEFAULT_PENDING_REQUEST_ALERT_MS, DEFAULT_SILENT_TURN_ALERT_MS, DEFAULT_T3_APP_LABEL, REQUEST_KIND_LABELS,
-  clearText, countRunToolCalls, findBlockingApproval, findBlockingRequest, findProviderRetryState, findSilentTurn,
+  DEFAULT_LIMITS_MS, DEFAULT_LONG_TOOL_INFO_MS, DEFAULT_LONG_TOOL_STUCK_MS, DEFAULT_PENDING_REQUEST_ALERT_MS, DEFAULT_SILENT_TURN_ALERT_MS, DEFAULT_T3_APP_LABEL, REQUEST_KIND_LABELS,
+  clearText, countRunToolCalls, findBlockingApproval, findBlockingRequest, findOpenToolItem, findProviderRetryState, findSilentTurn, hasRecentLiveProgress,
+  longToolClearText, longToolInfoText, longToolStuckText,
   pendingRequestAlertText, pendingRequestClearText, pendingRequestStatusLine,
   providerRetryAlertText, providerRetryClearText, silentTurnAlertText, silentTurnClearText, stuckAlerts,
   type BlockingApprovalDetail, type StuckLimits,
@@ -87,6 +88,8 @@ export interface BotOptions {
   pendingRequestAlertMs?: number; t3AppLabel?: string;
   // Silent live turn alert threshold and optional Codex log lookup for hidden first-retry reasons (#115)
   silentTurnAlertMs?: number; codexLogPath?: string; lookupCodexRetry?: (args: LookupCodexRetryArgs) => CodexRetryInfo | null;
+  // Long-running open tool/process thresholds (#119): informational notice (default 30 min) and real stuck alert (default 2 h)
+  longToolInfoMs?: number; longToolStuckMs?: number;
   // Bot-to-bot: other crew bots this bot takes mentions from, the bot-to-bot exchange cap (0 = off) and the unread header
   allowedBots?: { id: string; name: string; talkOnly?: boolean }[]; exchangeCap?: number; headerMaxMessages?: number; headerMaxChars?: number;
   // Visible feedback on deliberate NO_REPLY to a person's direct mention when nothing was posted (#82): note (default), reaction, or off
@@ -295,6 +298,7 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
   typingEveryMs = 8000, session = () => "offline-test", backfillEveryMs = 60_000, searchPagesPerStep = 20, stuckLimits = DEFAULT_LIMITS_MS,
   pendingRequestAlertMs = DEFAULT_PENDING_REQUEST_ALERT_MS, t3AppLabel = DEFAULT_T3_APP_LABEL,
   silentTurnAlertMs = DEFAULT_SILENT_TURN_ALERT_MS, codexLogPath, lookupCodexRetry = defaultLookupCodexRetry,
+  longToolInfoMs = DEFAULT_LONG_TOOL_INFO_MS, longToolStuckMs = DEFAULT_LONG_TOOL_STUCK_MS,
   allowedBots = [], exchangeCap = 2, silentFeedback = "note", headerMaxMessages = 20, headerMaxChars = 4000, attachmentsDir, inboxDir, fetchFile, approvalOwnerId = null, dm = false, threadContext, activeThreads, notesRoot, startedAt, version = null }: BotOptions) {
   const K = (k: string) => `${conversationKey}:${k}`;
   if (!Array.isArray(allowedAuthors) || !allowedAuthors.length || !allowedAuthors.every((a: unknown) => typeof a === "string" && /^\d+$/.test(a))) {
@@ -1158,7 +1162,7 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
   // If a previously closed Discord thread is later unarchived and mentioned again, start a fresh session cleanly.
   function reopen(): void {
     const dropped = buffer.atomically(() => {
-      for (const k of ["threadClosing", "threadClosed", "threadIntro", "threadTitle", "watermark", "headerSince", "reset", "stop", "closeJobs", "resetAlert", "threadAlert", "pendingReqAlert", "providerRetryAlert", "silentTurnAlert"]) {
+      for (const k of ["threadClosing", "threadClosed", "threadIntro", "threadTitle", "watermark", "headerSince", "reset", "stop", "closeJobs", "resetAlert", "threadAlert", "pendingReqAlert", "providerRetryAlert", "silentTurnAlert", "longToolAlert"]) {
         buffer.kvDelete(K(k));
       }
       return buffer.purgeClosedConversation(conversationKey);
@@ -1280,8 +1284,8 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
     const kind = h.key.split(":")[0];
     if (kind === "reply") return found ? "bridge.reply_found" : "bridge.reply_posted";
     if (kind === "relay") return found ? "bridge.relay_found" : "bridge.relay_posted";
-    if (kind === "alert" || kind === "talert") return "bridge.stuck_alert_posted";
-    if (kind === "clear" || kind === "tclear") return "bridge.stuck_cleared";
+    if (kind === "alert" || kind === "talert" || kind === "longtoolstuck") return "bridge.stuck_alert_posted";
+    if (kind === "clear" || kind === "tclear" || kind === "longtoolclear") return "bridge.stuck_cleared";
     if (kind === "tool") return found ? "bridge.tool_found" : "bridge.tool_posted";
     if (kind === "silent") return found ? "bridge.silent_note_found" : "bridge.silent_note_posted";
     return "bridge.notice_posted";
@@ -1416,6 +1420,7 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
   let verifiedPendingReqSeq: number | null = null;
   let verifiedProviderRetrySeq: number | null = null;
   let verifiedSilentTurnSeq: number | null = null;
+  let verifiedLongToolSeq: number | null = null;
   async function staleAlert(h: OutboxRow): Promise<boolean> {
     const [kind, a, b] = h.key.split(":");
     if (kind === "alert") {
@@ -1549,6 +1554,48 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
       log.emit("bridge.silent_turn_withdrawn", { bot: name, key: h.key, runId: prev.runId });
       return true;
     }
+    if (kind === "longtool" || kind === "longtoolstuck") {
+      const seq = Number(a);
+      const isStuck = kind === "longtoolstuck";
+      const st = longToolState();
+      const matchesSeq = isStuck ? st.active?.stuckSeq === seq : st.active?.infoSeq === seq;
+      if (!st.active || !matchesSeq) {
+        buffer.outboxDrop(h.id);
+        log.emit("bridge.long_tool_withdrawn", { bot: name, key: h.key });
+        return true;
+      }
+      if (verifiedLongToolSeq === seq) return false;
+      const bound = buffer.kvGet(K("threadId"));
+      let projection: Projection | null = null;
+      if (bound) {
+        try { projection = await t3.projection(bound); } catch (e) { log.emit("bridge.projection_unavailable", { bot: name, error: errText(e) }); }
+      }
+      const open = buffer.openBatches(conversationKey)[0] ?? null;
+      const found = bound && projection && open?.status === "sent"
+        ? findOpenToolItem(projection, st.active.runId, now(), { fallbackStartMs: open.status_since })
+        : null;
+      const limit = isStuck ? longToolStuckMs : longToolInfoMs;
+      if (found && found.runId === st.active.runId && found.itemKey === st.active.itemKey && found.ageMs >= limit) {
+        verifiedLongToolSeq = seq;
+        return false;
+      }
+      const prev = st.active;
+      buffer.atomically(() => {
+        if (!buffer.outboxDrop(h.id)) return;
+        const cur = longToolState();
+        if (!cur.active) return;
+        if (isStuck && cur.active.stuckSeq === seq) {
+          saveLongToolState({
+            seq: cur.seq,
+            active: cur.active.infoSeq !== null ? { ...cur.active, stage: "info", stuckSeq: null } : null,
+          });
+        } else if (!isStuck && cur.active.infoSeq === seq) {
+          saveLongToolState({ seq: cur.seq, active: cur.active.stage === "info" ? null : { ...cur.active, infoSeq: null } });
+        }
+      });
+      log.emit("bridge.long_tool_withdrawn", { bot: name, key: h.key, runId: prev.runId, ...(bound && !projection ? { reason: "projection unavailable" } : {}) });
+      return true;
+    }
     return false;
   }
   // A bridge-owned silent-feedback reaction (#82): PUT is idempotent, so recovery repeats it; 404 drops it,
@@ -1664,7 +1711,7 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
       // only this part is settled, as skipped: the reply or relay is done once all its parts are (the others still post)
       if (kind === "reply") buffer.recordReplyPart(Number(a), Number(b), parts, `refused:${h.id}`);
       else if (kind === "relay") buffer.recordRelayPart(Number(a), Number(b), parts, `refused:${h.id}`);
-      if (!["notice", "alert", "clear", "talert", "tclear", "refused", "ralert", "rclear", "silent", "sreact", "preq", "pclear", "pretry", "pretryclear", "silentturn", "silentclear"].includes(kind)) {
+      if (!["notice", "alert", "clear", "talert", "tclear", "refused", "ralert", "rclear", "silent", "sreact", "preq", "pclear", "pretry", "pretryclear", "silentturn", "silentclear", "longtool", "longtoolstuck", "longtoolclear"].includes(kind)) {
         buffer.enqueue(conversationKey, { key: `refused:${h.id}`, nonce: `f${h.id}`,
           content: kind === "edit" ? `⚠️ ${name} could not update one of its messages here: Discord refused the edit. It was skipped so later messages can go out.`
             : `⚠️ ${name} could not post one message here: Discord refused it (for example a missing permission or a file type that isn't allowed). It was skipped so later messages can go out.` });
@@ -2003,6 +2050,16 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
     JSON.parse(buffer.kvGet(K("silentTurnAlert")) ?? '{"seq":0,"active":null}') as SilentTurnAlertState;
   const saveSilentTurnState = (v: SilentTurnAlertState) => buffer.kvSet(K("silentTurnAlert"), JSON.stringify(v));
 
+  type LongToolActive = {
+    seq: number; runId: string; batchId: number | null; batchEpisode: number | null;
+    itemKey: string; type: string; startedAtMs: number;
+    stage: "info" | "stuck"; infoSeq: number | null; stuckSeq: number | null;
+  };
+  type LongToolAlertState = { seq: number; active: LongToolActive | null };
+  const longToolState = (): LongToolAlertState =>
+    JSON.parse(buffer.kvGet(K("longToolAlert")) ?? '{"seq":0,"active":null}') as LongToolAlertState;
+  const saveLongToolState = (v: LongToolAlertState) => buffer.kvSet(K("longToolAlert"), JSON.stringify(v));
+
   const escalatedBatchForRun = (escalatedBatch: BatchRow | null | undefined, runId: string, read: ThreadRead): BatchRow | null => {
     if (!escalatedBatch || escalatedBatch.status !== "escalated") return null;
     if (escalatedBatch.alerted_episode === escalatedBatch.episode) return null;
@@ -2264,17 +2321,171 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
     return { active: active !== null, queued };
   }
 
+  // Track long-running open tool/process items on live sent turns (#119):
+  //   - at longToolInfoMs (default 30 min): post one informational ⏳ notice (no "Stuck, needs help"),
+  //   - at longToolStuckMs (default 2 h, configurable): escalate to a real ⚠️ Stuck, needs help alert,
+  //   - when the open tool or turn ends: withdraw any unsent queued notice, or post one ✅ reply clear.
+  // Also reports whether the live run has an open tool or recent real progress so the generic 30-min `sent`
+  // alert stays quiet on healthy long-running work while still firing unchanged when there is no live run.
+  function reconcileLongTool({ projection, read, targetRunId, batch }: {
+    projection: Projection | null; read: ThreadRead; targetRunId: string | null; batch: BatchRow | null;
+  }): { active: boolean; queued: boolean; suppressSent: boolean } {
+    const st = longToolState();
+    const runStatusOf = (runId: string): string | null =>
+      projection?.runs?.find((r) => r.id === runId)?.status
+      ?? (read.recentRuns ?? []).find((r) => r.runId === runId)?.status
+      ?? null;
+    let queued = false;
+    const emitLongToolEnd = (prev: LongToolActive, rs: string | null) => {
+      const stuckEntry = prev.stuckSeq !== null ? buffer.outboxEntry(conversationKey, `longtoolstuck:${prev.stuckSeq}`) : undefined;
+      const infoEntry = prev.infoSeq !== null ? buffer.outboxEntry(conversationKey, `longtool:${prev.infoSeq}`) : undefined;
+      const stuckDropped = stuckEntry?.state === "pending" && buffer.outboxDrop(stuckEntry.id);
+      const infoDropped = infoEntry?.state === "pending" && buffer.outboxDrop(infoEntry.id);
+      if (stuckDropped || infoDropped) log.emit("bridge.long_tool_withdrawn", { bot: name, runId: prev.runId, type: prev.type });
+      const stuckVisible = Boolean(stuckEntry && !stuckDropped && stuckEntry.state !== "dropped");
+      const infoVisible = Boolean(infoEntry && !infoDropped && infoEntry.state !== "dropped");
+      if (!stuckVisible && !infoVisible) return;
+      const postedEntry = stuckVisible ? stuckEntry : infoEntry;
+      const postedStage: "info" | "stuck" = stuckVisible ? "stuck" : "info";
+      buffer.enqueue(conversationKey, {
+        key: `longtoolclear:${prev.seq}`, nonce: `ltc${prev.seq}`,
+        content: longToolClearText(postedStage, prev.type, rs, name),
+        replyTo: refTo(postedEntry),
+      });
+      queued = true;
+      log.emit("bridge.long_tool_cleared", { bot: name, runId: prev.runId, stage: postedStage, type: prev.type, runStatus: rs });
+    };
+
+    if (!projection || !Array.isArray(projection.runs)) {
+      const act = st.active;
+      const rs = act ? runStatusOf(act.runId) : null;
+      if (act && rs && TERMINAL.has(rs)) {
+        buffer.atomically(() => {
+          emitLongToolEnd(act, rs);
+          saveLongToolState({ seq: st.seq, active: null });
+        });
+        return { active: false, queued, suppressSent: false };
+      }
+      return {
+        active: st.active !== null,
+        queued: false,
+        suppressSent: Boolean(st.active && batch && st.active.batchId === batch.id),
+      };
+    }
+
+    const sentLimit = stuckLimits.sent ?? DEFAULT_LIMITS_MS.sent ?? 30 * 60_000;
+    const found = batch && batch.status === "sent" && targetRunId
+      ? findOpenToolItem(projection, targetRunId, now(), { fallbackStartMs: batch.status_since })
+      : null;
+    const recentProgress = Boolean(
+      batch && batch.status === "sent" && targetRunId
+      && (found !== null || hasRecentLiveProgress(projection, targetRunId, now(), sentLimit)),
+    );
+
+    let active = st.active;
+    let seq = st.seq;
+    let changed = false;
+    buffer.atomically(() => {
+      if (active) {
+        const prev = active;
+        const sameItem = Boolean(found && found.runId === prev.runId && found.itemKey === prev.itemKey);
+        if (!sameItem) {
+          emitLongToolEnd(prev, runStatusOf(prev.runId));
+          active = null;
+          changed = true;
+        } else if (prev.stage === "info" && found && found.ageMs >= longToolStuckMs) {
+          const infoEntry = prev.infoSeq !== null ? buffer.outboxEntry(conversationKey, `longtool:${prev.infoSeq}`) : undefined;
+          const infoDropped = infoEntry?.state === "pending" && buffer.outboxDrop(infoEntry.id);
+          if (infoDropped) log.emit("bridge.long_tool_withdrawn", { bot: name, runId: prev.runId, type: prev.type });
+          const replyTo = infoDropped ? null : refTo(infoEntry);
+          seq += 1;
+          active = {
+            ...prev,
+            stage: "stuck",
+            infoSeq: infoDropped ? null : prev.infoSeq,
+            stuckSeq: seq,
+            batchId: batch ? batch.id : prev.batchId,
+            batchEpisode: batch ? batch.episode : prev.batchEpisode,
+          };
+          verifiedLongToolSeq = seq;
+          buffer.enqueue(conversationKey, {
+            key: `longtoolstuck:${seq}`, nonce: `lts${seq}`,
+            content: longToolStuckText(found, name),
+            replyTo,
+          });
+          queued = true;
+          changed = true;
+          log.emit("bridge.long_tool_stuck", { bot: name, runId: found.runId, type: found.type, ageMs: found.ageMs });
+        }
+      }
+      if (!active && found && batch) {
+        if (found.ageMs >= longToolStuckMs) {
+          seq += 1;
+          active = {
+            seq, runId: found.runId, batchId: batch.id, batchEpisode: batch.episode,
+            itemKey: found.itemKey, type: found.type, startedAtMs: found.startedAtMs,
+            stage: "stuck", infoSeq: null, stuckSeq: seq,
+          };
+          verifiedLongToolSeq = seq;
+          buffer.enqueue(conversationKey, {
+            key: `longtoolstuck:${seq}`, nonce: `lts${seq}`,
+            content: longToolStuckText(found, name),
+          });
+          queued = true;
+          changed = true;
+          log.emit("bridge.long_tool_stuck", { bot: name, runId: found.runId, type: found.type, ageMs: found.ageMs });
+        } else if (found.ageMs >= longToolInfoMs) {
+          seq += 1;
+          active = {
+            seq, runId: found.runId, batchId: batch.id, batchEpisode: batch.episode,
+            itemKey: found.itemKey, type: found.type, startedAtMs: found.startedAtMs,
+            stage: "info", infoSeq: seq, stuckSeq: null,
+          };
+          verifiedLongToolSeq = seq;
+          buffer.enqueue(conversationKey, {
+            key: `longtool:${seq}`, nonce: `lt${seq}`,
+            content: longToolInfoText(found, name),
+          });
+          queued = true;
+          changed = true;
+          log.emit("bridge.long_tool_info", { bot: name, runId: found.runId, type: found.type, ageMs: found.ageMs });
+        }
+      }
+      if (changed) saveLongToolState({ seq, active });
+    });
+    return { active: active !== null, queued, suppressSent: recentProgress || active !== null };
+  }
+
   const refTo = (e: OutboxRow | undefined): string | null => (e && e.state !== "dropped" ? (e.channel_message_id ?? `outbox:${e.id}`) : null);
-  function alertsPass(): void {
-    resetAlertPass();
+  function stuckAlertOptions({ extraSuppressSentBatchIds }: { extraSuppressSentBatchIds?: ReadonlySet<number> } = {}) {
     const pr = pendingReqState();
-    const suppressSentForBatchIds = new Set<number>(pr.active?.alerted && pr.active.batchId !== null ? [pr.active.batchId] : []);
+    const lt = longToolState();
+    const suppressSentForBatchIds = new Set<number>();
+    if (pr.active?.alerted && pr.active.batchId !== null) suppressSentForBatchIds.add(pr.active.batchId);
+    if (lt.active && lt.active.batchId !== null) suppressSentForBatchIds.add(lt.active.batchId);
+    if (extraSuppressSentBatchIds) for (const id of extraSuppressSentBatchIds) suppressSentForBatchIds.add(id);
     const pausedMsForBatch = (b: { id: number; episode: number; status_since: number }): number => {
       let ms = pr.batchPause && pr.batchPause.batchId === b.id && pr.batchPause.episode === b.episode ? pr.batchPause.ms : 0;
       if (pr.active && pr.active.batchId === b.id && pr.active.batchEpisode === b.episode) ms += Math.max(0, now() - Math.max(pr.active.since, b.status_since));
       return ms;
     };
-    const stuckOpts = { suppressSentForBatchIds, pausedMsForBatch };
+    return { suppressSentForBatchIds, pausedMsForBatch };
+  }
+  function sentAlertsPass({ extraSuppressSentBatchIds }: { extraSuppressSentBatchIds?: ReadonlySet<number> } = {}): boolean {
+    const stuckOpts = stuckAlertOptions({ extraSuppressSentBatchIds });
+    let queued = false;
+    const sentBatches = buffer.openBatches(conversationKey).filter((b) => b.status === "sent");
+    for (const a of stuckAlerts(sentBatches, now(), stuckLimits, name, stuckOpts)) {
+      buffer.recordAlert(a.batchId, a.episode, a.status);
+      buffer.enqueue(conversationKey, { key: `alert:${a.batchId}:${a.episode}`, content: a.text, nonce: `a${a.batchId}e${a.episode}` });
+      log.emit("bridge.stuck_alert", { bot: name, batchId: a.batchId, episode: a.episode, status: a.status, ageMs: a.ageMs });
+      queued = true;
+    }
+    return queued;
+  }
+  function alertsPass({ deferSent = false, extraSuppressSentBatchIds }: { deferSent?: boolean; extraSuppressSentBatchIds?: ReadonlySet<number> } = {}): void {
+    resetAlertPass();
+    const stuckOpts = stuckAlertOptions({ extraSuppressSentBatchIds });
     for (const r of buffer.unclearedAlerts(conversationKey)) {
       const current = r.batch_episode === r.episode;
       const queued = buffer.outboxEntry(conversationKey, `alert:${r.batch_id}:${r.episode}`);
@@ -2298,7 +2509,10 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
     const activeRetryRunId = providerRetryState().active?.runId ?? null;
     const activeSilentRunId = silentTurnState().active?.runId ?? null;
     const hasBoundThread = Boolean(buffer.kvGet(K("threadId")));
-    for (const a of stuckAlerts(buffer.openBatches(conversationKey), now(), stuckLimits, name, stuckOpts)) {
+    const alertBatches = deferSent
+      ? buffer.openBatches(conversationKey).filter((b) => b.status !== "sent")
+      : buffer.openBatches(conversationKey);
+    for (const a of stuckAlerts(alertBatches, now(), stuckLimits, name, stuckOpts)) {
       if (a.status === "escalated" && hasBoundThread && (activeRetryRunId || activeSilentRunId)) {
         const b = buffer.batch(a.batchId);
         if (b?.t3_run_id && (b.t3_run_id === activeRetryRunId || b.t3_run_id === activeSilentRunId)) continue;
@@ -2559,7 +2773,7 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
     const bound = buffer.kvGet(K("threadId"));
     if (!bound) {
       const dropped = buffer.atomically(() => {
-        for (const k of ["watermark", "headerSince", "threadTitle", "reset", "stop", "closeJobs", "resetAlert", "threadAlert", "pendingReqAlert", "providerRetryAlert", "silentTurnAlert"]) buffer.kvDelete(K(k));
+        for (const k of ["watermark", "headerSince", "threadTitle", "reset", "stop", "closeJobs", "resetAlert", "threadAlert", "pendingReqAlert", "providerRetryAlert", "silentTurnAlert", "longToolAlert"]) buffer.kvDelete(K(k));
         for (const r of buffer.kvWithPrefix(APPROVAL_CONFIRM_PREFIX)) buffer.kvDelete(r.key);
         buffer.kvSet(K("threadClosed"), "1");
         return buffer.purgeClosedConversation(conversationKey);
@@ -2639,7 +2853,7 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
       if (!list.some((a) => a.threadId === bound)) list.push({ threadId: bound, title: title ?? null, resetMessageId: "thread-close" });
       buffer.kvSet(K("archived"), JSON.stringify(list));
       buffer.kvDelete(K("threadId"));
-      for (const k of ["watermark", "headerSince", "threadTitle", "reset", "stop", "closeJobs", "resetAlert", "threadAlert", "pendingReqAlert", "providerRetryAlert", "silentTurnAlert"]) buffer.kvDelete(K(k));
+      for (const k of ["watermark", "headerSince", "threadTitle", "reset", "stop", "closeJobs", "resetAlert", "threadAlert", "pendingReqAlert", "providerRetryAlert", "silentTurnAlert", "longToolAlert"]) buffer.kvDelete(K(k));
       for (const r of buffer.kvWithPrefix(APPROVAL_CONFIRM_PREFIX)) buffer.kvDelete(r.key);
       buffer.kvSet(K("threadClosed"), "1");
       return buffer.purgeClosedConversation(conversationKey);
@@ -2657,16 +2871,29 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
     verifiedPendingReqSeq = null;
     verifiedProviderRetrySeq = null;
     verifiedSilentTurnSeq = null;
+    verifiedLongToolSeq = null;
     // The outbox head first: whatever an earlier step left unsettled is settled before this bot writes anything else.
     // While the head stays unsettled no message goes out, but everything else goes on.
     let draining = await drainOutbox();
     const drain = async () => { if (draining) draining = await drainOutbox(); };
     for (const row of buffer.unacked(conversationKey)) await ack(row);
-    alertsPass();
+    // Defer new `sent` stuck alerts until after this step inspects t3's projection so a live open tool item never
+    // triggers a stale 30-min "Stuck, needs help" alert on a single-step jump (#119). If t3 is unreachable or the
+    // step returns early before reconciling the open batch, flush the deferred `sent` check before exiting.
+    let sentDeferred = Boolean(buffer.kvGet(K("threadId")) && buffer.openBatches(conversationKey).some((b) => b.status === "sent"));
+    const flushDeferredSent = async (extraSuppressSentBatchIds?: ReadonlySet<number>) => {
+      if (!sentDeferred) return;
+      sentDeferred = false;
+      if (sentAlertsPass({ extraSuppressSentBatchIds })) {
+        try { await drain(); } catch (e) { draining = false; log.emit("bridge.alert_error", { bot: name, error: errText(e) }); }
+      }
+    };
+    alertsPass({ deferSent: sentDeferred });
     try { await drain(); } catch (e) { draining = false; log.emit("bridge.alert_error", { bot: name, error: errText(e) }); }
     if (!catchUp.inFlight && session() !== null && (!gateOpen() || now() - catchUp.lastAt >= backfillEveryMs)) {
       try { await backfill(); } catch (e) { log.emit("bridge.backfill_error", { bot: name, error: errText(e) }); }
     }
+    try {
     const threadId = await ensureThread();
     const initialOpen = buffer.openBatches(conversationKey);
     const escalatedOnly = initialOpen.length > 0 && initialOpen[0].status === "escalated";
@@ -2695,6 +2922,8 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
       if (pendingReqState().active) reconcilePendingRequest({ projection: null, read, targetRunId: null, batch: null });
       const rr = providerRetryState().active ? reconcileProviderRetry({ projection: null, read, targetRunId: null, batch: null }) : { active: false, queued: false, clearedRunId: null };
       if (silentTurnState().active) reconcileSilentTurn({ projection: null, read, targetRunId: null, batch: null, retryActive: rr.active, suppressedRunId: rr.clearedRunId });
+      if (longToolState().active) reconcileLongTool({ projection: null, read, targetRunId: null, batch: null });
+      await flushDeferredSent();
       await drain();
       return stop.done;
     }
@@ -2703,7 +2932,10 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
       await drain();
     }
     const reset = await resetStep(threadId, read);
-    if (reset.done) return reset.done;
+    if (reset.done) {
+      await flushDeferredSent();
+      return reset.done;
+    }
     exportArchived(); // in the background: never holds up the fresh session
 
     const open = buffer.openBatches(conversationKey);
@@ -2716,20 +2948,24 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
         let prActive = false;
         let retryActive = false;
         let silentActive = false;
-        if (busy || pendingReqState().active !== null || providerRetryState().active !== null || silentTurnState().active !== null) {
+        let longToolActive = false;
+        if (busy || pendingReqState().active !== null || providerRetryState().active !== null || silentTurnState().active !== null || longToolState().active !== null) {
           let projection: Projection | null = null;
           try { projection = await t3.projection(threadId); } catch (e) { log.emit("bridge.projection_unavailable", { bot: name, error: errText(e) }); }
           const pr = reconcilePendingRequest({ projection, read, targetRunId: null, batch: null });
           const rr = reconcileProviderRetry({ projection, read, targetRunId: null, batch: null, escalatedBatch: b });
           const sr = reconcileSilentTurn({ projection, read, targetRunId: null, batch: null, escalatedBatch: b, retryActive: rr.active, suppressedRunId: rr.clearedRunId });
+          const lt = reconcileLongTool({ projection, read, targetRunId: null, batch: null });
           prActive = pr.active;
           retryActive = rr.active;
           silentActive = sr.active;
-          if (pr.queued || rr.queued || sr.queued) await drain();
+          longToolActive = lt.active;
+          if (pr.queued || rr.queued || sr.queued || lt.queued) await drain();
         }
+        await flushDeferredSent();
         // Waiting on a human resolution, not t3 progress: report idle once alerts/outbox are drained and nothing is
         // actively running, so the step loop stays on the idle cadence instead of polling every 3 s (#113).
-        const waitingOnHumanOnly = gateOpen() && !busy && !prActive && !retryActive && !silentActive && !buffer.outboxHead(conversationKey) && !buffer.unpostedDelivered(conversationKey).length && !resetState() && !stopState();
+        const waitingOnHumanOnly = gateOpen() && !busy && !prActive && !retryActive && !silentActive && !longToolActive && !buffer.outboxHead(conversationKey) && !buffer.unpostedDelivered(conversationKey).length && !resetState() && !stopState();
         return { phase: waitingOnHumanOnly ? "idle" : "open", ...v };
       }
       let projection: Projection | null = null, queue: QueueList | null = null;
@@ -2740,7 +2976,9 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
         const pr = reconcilePendingRequest({ projection, read, targetRunId: batchRunId(b, read) ?? null, batch: null });
         const rr = reconcileProviderRetry({ projection, read, targetRunId: null, batch: null });
         const sr = reconcileSilentTurn({ projection, read, targetRunId: null, batch: null, retryActive: rr.active, suppressedRunId: rr.clearedRunId });
-        if (pr.queued || rr.queued || sr.queued) await drain();
+        const lt = reconcileLongTool({ projection, read, targetRunId: null, batch: null });
+        if (pr.queued || rr.queued || sr.queued || lt.queued) await drain();
+        await flushDeferredSent();
         const st = settlement(b, { projection, queue });
         if (st.settled) { buffer.markSettled(b.id); log.emit("bridge.settled", { bot: name, batchId: b.id, why: st.why }); }
         else if (lastVerdict.get(b.id) !== `unsettled/${st.why}`) { lastVerdict.set(b.id, `unsettled/${st.why}`); log.emit("bridge.unsettled", { bot: name, batchId: b.id, why: st.why }); }
@@ -2764,19 +3002,24 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
       const pr = reconcilePendingRequest({ projection, read, targetRunId, batch: sentBatch });
       const rr = reconcileProviderRetry({ projection, read, targetRunId, batch: sentBatch, escalatedBatch });
       const sr = reconcileSilentTurn({ projection, read, targetRunId, batch: sentBatch, escalatedBatch, retryActive: rr.active, suppressedRunId: rr.clearedRunId });
-      if (pr.queued || rr.queued || sr.queued) await drain();
+      const lt = reconcileLongTool({ projection, read, targetRunId, batch: sentBatch });
+      const extraSuppress = lt.suppressSent && sentBatch ? new Set([sentBatch.id]) : undefined;
+      if (pr.queued || rr.queued || sr.queued || lt.queued) await drain();
+      await flushDeferredSent(extraSuppress);
       if ((v.state === "running" || v.state === "queued") && !pr.active) await typing();
       return { phase: "open", ...v };
     }
     const busy = isBusy(read);
-    if (busy || pendingReqState().active !== null || providerRetryState().active !== null || silentTurnState().active !== null) {
+    if (busy || pendingReqState().active !== null || providerRetryState().active !== null || silentTurnState().active !== null || longToolState().active !== null) {
       let projection: Projection | null = null;
       try { projection = await t3.projection(threadId); } catch (e) { log.emit("bridge.projection_unavailable", { bot: name, error: errText(e) }); }
       const pr = reconcilePendingRequest({ projection, read, targetRunId: null, batch: null });
       const rr = reconcileProviderRetry({ projection, read, targetRunId: null, batch: null });
       const sr = reconcileSilentTurn({ projection, read, targetRunId: null, batch: null, retryActive: rr.active, suppressedRunId: rr.clearedRunId });
-      if (pr.queued || rr.queued || sr.queued) await drain();
+      const lt = reconcileLongTool({ projection, read, targetRunId: null, batch: null });
+      if (pr.queued || rr.queued || sr.queued || lt.queued) await drain();
     }
+    await flushDeferredSent();
     if (!gateOpen()) return { phase: "catching-up" };
     if (busy || !buffer.buffered(conversationKey, reset.limit).length) return { phase: busy ? "busy" : "idle" };
     let inBatch = new Set<string>();
@@ -2784,6 +3027,10 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
     await sendBatch(threadId, b);
     await typing();
     return { phase: "sent", batchId: b.id };
+    } catch (e) {
+      await flushDeferredSent().catch(() => {});
+      throw e;
+    }
   }
 
   return { accept, onMessageUpdate, onMessageDelete, backfill, initWatermark, initWatermarkAt, step, ensureThread, requestNew, requestStop, inspectApproval, isWrongApprovalUser, confirmApproval, cancelApproval, requestClose, reopen, isClosed, status, setBotUserId: (id: string) => { state.botUserId = id; publishToolConfig(); }, state };

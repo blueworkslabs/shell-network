@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { COMMANDS, commandMatches, reconcileCommands, interactionDispatch, type CommandBody, type CommandsPort, type ExistingCommand, type InteractionPort } from "../lib/commands.ts";
-import { makeBot, NEW_WRAPUP_TEXT } from "../lib/bot.ts";
+import { makeBot, wrapupText } from "../lib/bot.ts";
 import { conversationKeyFor } from "../lib/bots.ts";
 import { memoryLog } from "../lib/log.ts";
 import { fakeT3, fakeDiscord, HUMAN_ID, STRANGER_ID } from "./fakes.ts";
@@ -176,7 +176,7 @@ test("INTERACTION /new: defer first, then the edit; the reset runs once through 
   w.finish(t1, "done");
   await w.steps(3);
   const wrap = w.t3.sends().filter((s) => s.threadId === t1).at(-1)!.message!;
-  assert.ok(wrap.includes(NEW_WRAPUP_TEXT) && wrap.includes(`[interaction:${id}]`), wrap);
+  assert.ok(wrap.includes(wrapupText("memory/channels/shell-network")) && wrap.includes(`[interaction:${id}]`), wrap);
   w.finish(t1, "noted"); // the agent answers in text instead of NO_REPLY
   await w.steps(5);
   assert.deepEqual(w.t3.calls.filter((c) => c.tool === "archive").map((c) => c.threadId), [t1]);

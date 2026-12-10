@@ -11,7 +11,9 @@ layout:
 - `USER.md`: who the agent works for and their standing preferences.
 - `CREW.md`: how the crew works (memory habits, red lines, Discord etiquette, code rules).
 - `MEMORY.md`: curated long-term facts and decisions.
-- `memory/YYYY-MM-DD.md`: daily notes, written by the agent at the end of each task.
+- `memory/channels/<channel>/YYYY-MM-DD.md`: per-channel daily notes written by the agent at the end of each task
+  (Discord threads share their parent channel's folder; DMs live under `memory/channels/dm/YYYY-MM-DD.md`). Existing
+  flat `memory/YYYY-MM-DD.md` files remain searchable via `memory_search`.
 
 Configure the provider to load these instructions: for example, use `CLAUDE.md` imports for Claude, `GEMINI.md` imports
 for Gemini via Antigravity (see [SETUP.md](SETUP.md#gemini-through-antigravity)), or prepare an `AGENTS.md` from the
@@ -19,10 +21,11 @@ same files for Codex. This is workspace setup, not automatic generation by the b
 a generated file when its sources change. Daily notes and other changing memory should be read by the agent as
 needed. The agent edits its own notes; the persona files change only on purpose.
 
-Sessions are finite. `/new` (see [ARCHITECTURE.md](ARCHITECTURE.md)) has the agent write its daily note, archives the
-channel's t3 thread and starts a fresh one whose first batch tells it to read its recent daily notes. With
-`BRIDGE_NOTES_DIR` the archived thread is exported into `sessions/` automatically, so the old conversation stays
-searchable. Each channel is its own conversation; workspace, persona and notes are shared across channels.
+Sessions are finite. `/new` (see [ARCHITECTURE.md](ARCHITECTURE.md)) has the agent write today's daily note in
+`memory/channels/<channel>/YYYY-MM-DD.md`, archives the channel's t3 thread and starts a fresh one whose first batch
+tells it to read the latest 1–2 notes in that channel's folder when needed. With `BRIDGE_NOTES_DIR` the archived thread
+is exported into `sessions/` automatically, so the old conversation stays searchable. Each channel is its own
+conversation; workspace, persona and notes root are shared across channels, while daily notes are scoped per channel.
 
 ## Searching saved notes
 

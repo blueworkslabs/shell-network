@@ -47,10 +47,31 @@ import type { ApprovalDecision, ApprovalRequestKind, BatchRow, BlockingRequestKi
 export interface AcceptResult { accepted: boolean; inserted?: boolean; reason?: string; wake?: boolean }
 // What a person's bare mention (no text) stands for in the batch: an explicit bridge note, never invented user text.
 export const BARE_MENTION_TEXT = "[bridge: a mention without text, i.e. go on with the conversation above]";
-// What a `/new` becomes in the old thread: the wrap-up turn before the session is archived.
-export const NEW_WRAPUP_TEXT = "/new: this session is being archived and a fresh one starts after this turn. Write today's daily note for the project of this channel now (what was done, decided and left open), then reply with exactly NO_REPLY.";
-// First batch of a fresh session: nothing carries over except what the agent wrote down.
-export const FRESH_SESSION_TEXT = "[Fresh session: the previous one was archived by /new and you remember nothing of it. Read today's and yesterday's daily notes before you answer; they are your continuity.]";
+// What a `/new` becomes in the old thread: the wrap-up turn before the session is archived (#122: scoped per channel).
+export const NEW_WRAPUP_PREFIX = "/new: this session is being archived and a fresh one starts after this turn.";
+export function sanitizeChannelSlug(raw: string | null | undefined, fallbackId: string): string {
+  const clean = (v: string | null | undefined): string =>
+    (typeof v === "string" ? v : "")
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, "-")
+      .replace(/^[-_]+|[-_]+$/g, "")
+      .slice(0, 64)
+      .replace(/[-_]+$/g, "");
+  return clean(raw) || clean(fallbackId) || "channel";
+}
+export function channelNotesDirFor({ dm, channelId, channelName, threadContext }: {
+  dm?: boolean; channelId: string; channelName?: string; threadContext?: Pick<ThreadContext, "parentId" | "parentName">;
+}): string {
+  if (dm) return "memory/channels/dm";
+  if (threadContext) return `memory/channels/${sanitizeChannelSlug(threadContext.parentName, threadContext.parentId)}`;
+  return `memory/channels/${sanitizeChannelSlug(channelName, channelId)}`;
+}
+export const wrapupText = (notesDir: string): string =>
+  `${NEW_WRAPUP_PREFIX} Write today's daily note in \`${notesDir}/YYYY-MM-DD.md\` (UTC date; what was done, decided, and left open), then reply with exactly NO_REPLY.`;
+export const isWrapupText = (text: string): boolean => text.startsWith(NEW_WRAPUP_PREFIX);
+// First batch of a fresh session: nothing carries over except what the agent wrote down (#122: scoped per channel).
+export const freshSessionText = (notesDir: string): string =>
+  `[Fresh session: the previous one was archived by /new and you remember nothing of it. If the message depends on earlier work, read the latest 1–2 notes in \`${notesDir}/\` before you answer; they are your continuity.]`;
 // Deliberate NO_REPLY feedback on direct person mentions when nothing was posted (#82).
 export const SILENT_NOTE_TEXT = "(chose not to reply)";
 export const SILENT_REACTION_EMOJI = "🔇";
@@ -323,6 +344,7 @@ export function makeBot({ name, conversationKey, channelId, channelName, channel
   let currentThreadLabel: string | undefined = threadLabel;
   let nameResolved = dm || Boolean(threadContext) ? true : (channelNameResolved ?? (channelName !== channelId));
   let resolveNameInFlight: Promise<void> | null = null;
+  const channelNotesDir = () => channelNotesDirFor({ dm, channelId, channelName: currentChannelName, threadContext });
   // What this bot's Discord tool (bin/discord-tool.ts) works with: the one channel, this bot, the crew it may name,
   // the cap. Published whenever the bot's own user id is known (and re-published when a guild channel name changes, #121).
   const channelMeta = () => dm
@@ -384,7 +406,7 @@ export function makeBot({ name, conversationKey, channelId, channelName, channel
   // An allowlisted person's message that is exactly `/new` (this bot's mention optional, none needed) starts a reset,
   // kept in kv `reset` = { id (the message), stage, oldThread?, oldTitle?, newTitle? }:
   //   drain    messages before the /new go to the old thread as usual; later ones wait (buffer, limit)
-  //   wrapup   the /new itself is sent as one batch (NEW_WRAPUP_TEXT: write the daily note)
+  //   wrapup   the /new itself is sent as one batch (wrapupText: write the channel's daily note)
   //   handoff  after the wrap-up, if the old thread owns jobs: launch the replacement, ask it to rebind,
   //            verify all bindings, and drain outstanding old-thread work before archiving
   //   archive  archive the old thread, then persist the archive record and promote the replacement (or let
@@ -424,7 +446,7 @@ export function makeBot({ name, conversationKey, channelId, channelName, channel
       if (!cur) saveReset({ id: cmd.id, source: cmd.source, stage: "drain" });
       // a command is a person's word like a message: it resets the exchange cap, also for the Discord tool's budget
       if (cmd.source === "interaction") buffer.recordResetBoundary(cmd.id, channelId);
-      return buffer.accept({ source: cmd.source, sourceMessageId: cmd.id, conversationKey, author: cmd.author, text: NEW_WRAPUP_TEXT, receivedAt: cmd.receivedAt, channelId });
+      return buffer.accept({ source: cmd.source, sourceMessageId: cmd.id, conversationKey, author: cmd.author, text: wrapupText(channelNotesDir()), receivedAt: cmd.receivedAt, channelId });
     });
     log.emit("bridge.new_command", { bot: name, sourceMessageId: cmd.id, source: cmd.source, inserted: r.inserted });
     return { accepted: true, inserted: r.inserted };
@@ -861,7 +883,7 @@ export function makeBot({ name, conversationKey, channelId, channelName, channel
         .map(({ scheduledTaskId, enabled }) => ({ scheduledTaskId, enabled }));
       const newTitle = newThreadTitle();
       rs = { ...rs, stage: jobs.length ? "handoff" : "archive", oldThread: threadId, oldTitle: buffer.kvGet(K("threadTitle")), newTitle,
-        ...(jobs.length ? { handoff: { resetId: rs.id, oldThread: threadId, newTitle, jobs } } : {}) };
+        ...(jobs.length ? { handoff: { resetId: rs.id, oldThread: threadId, newTitle, notesDir: channelNotesDir(), jobs } } : {}) };
       saveReset(rs);
     }
     const archivedHandoff = rs.stage === "handoff" && rs.handoffArchiveReady && read.thread?.archived === true;
@@ -1864,7 +1886,7 @@ export function makeBot({ name, conversationKey, channelId, channelName, channel
   function silentFeedbackTarget(b: BatchRow, runId: string, read: ThreadRead): string | null {
     if (silentFeedback === "off") return null;
     const rows = buffer.inboundOf(b.id);
-    if (rows.some((r) => r.text === NEW_WRAPUP_TEXT)) return null;
+    if (rows.some((r) => isWrapupText(r.text))) return null;
     const hit = rows.find((r) => r.source === "discord" && r.author_kind === "human" && buffer.kvGet(K(`directMention:${r.source_message_id}`)) === "1");
     if (!hit) return null;
     if (runPostedViaTool(runId, read)) return null;
@@ -2707,7 +2729,7 @@ export function makeBot({ name, conversationKey, channelId, channelName, channel
     if (newest) buffer.kvSet(K("headerSince"), newest);
     // Emit the full channel/thread tool hint and single-line crew list once per t3 thread (and whenever the crew list
     // changes across restarts); emit a terse single-line channel/thread tag on subsequent batches (#120).
-    const fresh = buffer.kvGet(K("fresh")) ? `${FRESH_SESSION_TEXT}\n` : "";
+    const fresh = buffer.kvGet(K("fresh")) ? `${freshSessionText(channelNotesDir())}\n` : "";
     if (fresh) buffer.kvDelete(K("fresh")); // inside createBatch's transaction: the first batch of the fresh thread carries it
     let threadIntro = "";
     if (threadContext && !buffer.kvGet(K("threadIntro"))) {

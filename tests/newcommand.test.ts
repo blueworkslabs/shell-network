@@ -5,7 +5,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { type Buffer } from "../lib/buffer.ts";
-import { makeBot, NEW_WRAPUP_TEXT, FRESH_SESSION_TEXT } from "../lib/bot.ts";
+import { makeBot, wrapupText, freshSessionText, sanitizeChannelSlug, channelNotesDirFor, SILENT_NOTE_TEXT } from "../lib/bot.ts";
+import { handoffInput } from "../lib/schedule-handoff.ts";
 import { conversationKeyFor } from "../lib/bots.ts";
 import { memoryLog } from "../lib/log.ts";
 import { gatewayDispatch, stepAll } from "../lib/startup.ts";
@@ -13,6 +14,9 @@ import { fakeT3, fakeDiscord, HUMAN_ID, STRANGER_ID } from "./fakes.ts";
 import { openTempBuffer, tempDir } from "./tmp.ts";
 
 const CH = "shell-network";
+const NOTES_DIR = "memory/channels/shell-network";
+const WRAP_TEXT = wrapupText(NOTES_DIR);
+const FRESH_TEXT = freshSessionText(NOTES_DIR);
 const BOT = "333333333333333333", HERMES = "444444444444444444";
 const KEY = conversationKeyFor("gem", CH);
 
@@ -84,7 +88,7 @@ test("NEW: earlier messages finish in the old thread, then one wrap-up turn, arc
   assert.match(first, /first job/);
   assert.match(before, /before the cut/);
   assert.doesNotMatch(before, /after the cut|\/new/, "nothing from the other side of the cut reaches the old thread, not even in the header");
-  assert.ok(wrap.includes(NEW_WRAPUP_TEXT) && !wrap.includes("after the cut"), wrap);
+  assert.ok(wrap.includes(WRAP_TEXT) && !wrap.includes("after the cut"), wrap);
   assert.deepEqual(w.archives(), [], "not archived while the wrap-up turn runs");
   assert.equal(w.confirmations().length, 0);
 
@@ -98,7 +102,7 @@ test("NEW: earlier messages finish in the old thread, then one wrap-up turn, arc
   assert.equal(w.sentTo(t1).length, 3, "nothing more went to the old thread");
   const [fresh] = w.sentTo(t2);
   assert.match(fresh, /after the cut/);
-  assert.ok(fresh.includes(FRESH_SESSION_TEXT), "the fresh thread is told to read its notes");
+  assert.ok(fresh.includes(FRESH_TEXT), "the fresh thread is told to read its notes");
   const conf = w.confirmations();
   assert.equal(conf.length, 1);
   assert.equal(conf[0].message_reference?.message_id, cmd.id, "the confirmation replies to the /new");
@@ -111,7 +115,7 @@ test("NEW: earlier messages finish in the old thread, then one wrap-up turn, arc
   await w.steps(3);
   await w.say("next");
   await w.steps(2);
-  assert.ok(!w.sentTo(t2)[1].includes(FRESH_SESSION_TEXT));
+  assert.ok(!w.sentTo(t2)[1].includes(FRESH_TEXT));
   assert.equal(w.confirmations().length, 1);
 });
 
@@ -127,7 +131,7 @@ test("NEW WAITS: while a turn runs nothing is archived or cut off", async () => 
   w.finish(t1, "done");
   await w.steps(3);
   assert.equal(w.sentTo(t1).length, 2);
-  assert.ok(w.sentTo(t1)[1].includes(NEW_WRAPUP_TEXT));
+  assert.ok(w.sentTo(t1)[1].includes(WRAP_TEXT));
 });
 
 test("NEW REDELIVERY: the same /new again, a second /new while one is pending, and a replay after it finished change nothing", async () => {
@@ -175,7 +179,7 @@ for (const point of ["archive", "launch"] as const) {
     assert.notEqual(t2, t1);
     assert.equal(w.confirmations().length, 1);
     assert.equal(w.buffer.kvGet(`${KEY}:reset`), null);
-    assert.equal(w.sentTo(t2).filter((s) => s.includes(FRESH_SESSION_TEXT)).length, 1);
+    assert.equal(w.sentTo(t2).filter((s) => s.includes(FRESH_TEXT)).length, 1);
     assert.match(w.sentTo(t2)[0], /after the cut/);
     if (point === "archive") {
       assert.deepEqual(w.archives(), [t1, t1], "the repeated call got t3's real 'already archived' error; the thread reads as archived, so it counts as done");
@@ -230,7 +234,7 @@ test("NEW CRASH between the redelivered /new and its state: the redelivery compl
   w.buffer.kvSet(`${KEY}:reset`, JSON.stringify({ id: m.id, stage: "drain" }));
   assert.deepEqual(await w.bot.accept(m), { accepted: true, inserted: true });
   await w.steps(2);
-  assert.ok(w.sentTo(w.thread())[0].includes(NEW_WRAPUP_TEXT));
+  assert.ok(w.sentTo(w.thread())[0].includes(WRAP_TEXT));
 });
 
 test("NEW PER CHANNEL: /new in one channel leaves the other channel's session alone", async () => {
@@ -378,4 +382,108 @@ test("NEW carries configured modelSelection.options into the fresh session (and 
   const p2 = plain.thread();
   assert.deepEqual(plain.t3.threads.get(p2)!.modelSelection, { instanceId: "crewGemClaude", model: "m" });
   assert.equal("options" in plain.t3.threads.get(p2)!.modelSelection!, false);
+});
+
+test("PER-CHANNEL DAILY NOTES (#122): safe slug sanitization, guild/thread/DM scoping, schedule handoff, and wrap-up silence suppression", async () => {
+  // 1. Safe slug sanitization: lowercase [a-z0-9_-], no path traversal or unsafe chars, clean fallback to channelId
+  assert.equal(sanitizeChannelSlug("Shell-Network", "100"), "shell-network");
+  assert.equal(sanitizeChannelSlug("Project_Alpha 2!!", "100"), "project_alpha-2");
+  assert.equal(sanitizeChannelSlug("../../etc/passwd", "100"), "etc-passwd");
+  assert.equal(sanitizeChannelSlug("..", "123456789"), "123456789");
+  assert.equal(sanitizeChannelSlug("///   ", "123456789"), "123456789");
+  assert.equal(sanitizeChannelSlug("🔥🚀", "123456789"), "123456789");
+  assert.equal(sanitizeChannelSlug(undefined, "123456789"), "123456789");
+  assert.equal(sanitizeChannelSlug("___---___", "123456789"), "123456789");
+  assert.equal(sanitizeChannelSlug("a".repeat(80), "123").length, 64);
+  for (const s of [
+    sanitizeChannelSlug("../../etc/passwd", "100"),
+    sanitizeChannelSlug("..", "100"),
+    sanitizeChannelSlug("sessions", "100"),
+    sanitizeChannelSlug("weird\\path/name", "100"),
+  ]) {
+    assert.match(s, /^[a-z0-9][a-z0-9_-]{0,63}$/);
+    assert.ok(!s.includes("..") && !s.includes("/") && !s.includes("\\"));
+  }
+
+  // 2. Folder routing for guild channel, Discord thread (shares parent), and DM
+  assert.equal(channelNotesDirFor({ channelId: "111", channelName: "Ops_Room" }), "memory/channels/ops_room");
+  assert.equal(channelNotesDirFor({ channelId: "111" }), "memory/channels/111");
+  assert.equal(
+    channelNotesDirFor({ channelId: "222", channelName: "sub-thread", threadContext: { parentId: "111", parentName: "Ops_Room" } }),
+    "memory/channels/ops_room",
+  );
+  assert.equal(channelNotesDirFor({ dm: true, channelId: "333", channelName: "dm" }), "memory/channels/dm");
+
+  // 3. Schedule handoff includes scoped notesDir and rejects unsafe notesDir values
+  const safeHandoff = handoffInput("gem.111", {
+    resetId: "r1", oldThread: "t1", newTitle: "new", notesDir: "memory/channels/ops_room",
+    jobs: [{ scheduledTaskId: "j1", enabled: true }],
+  });
+  assert.ok(safeHandoff.message.includes("memory/channels/ops_room/"));
+  const unsafeHandoff = handoffInput("gem.111", {
+    resetId: "r1", oldThread: "t1", newTitle: "new", notesDir: "memory/channels/../../etc",
+    jobs: [{ scheduledTaskId: "j1", enabled: true }],
+  });
+  assert.ok(!unsafeHandoff.message.includes(".."), "unsafe notesDir falls back cleanly");
+
+  // 4. End-to-end: Discord thread /new uses parent folder; DM /new uses memory/channels/dm/; wrap-up NO_REPLY does not trigger silent-feedback note
+  const runScopedNew = async (opts: { ch: string; channelName?: string; dm?: boolean; threadContext?: { parentId: string; parentName: string; threadName: string; isPrivate?: boolean } }) => {
+    const path = join(tempDir("new-scoped-"), "buffer.db");
+    let clock = 1_792_500_000_000;
+    const now = () => clock;
+    const t3 = fakeT3();
+    const discord = fakeDiscord({ channelId: opts.ch, botUserId: BOT, now });
+    const log = memoryLog();
+    const buffer = openTempBuffer(path, { now });
+    const key = conversationKeyFor("gem", opts.ch);
+    const bot = makeBot({
+      name: "Gem", conversationKey: key, channelId: opts.ch, channelName: opts.channelName,
+      dm: opts.dm, threadContext: opts.threadContext, silentFeedback: "note",
+      botUserId: BOT, allowedAuthors: [HUMAN_ID], projectId: "proj-gem",
+      modelSelection: { instanceId: "crewGem", model: "m" },
+      buffer, t3, discord, log, now, session: () => "s1",
+    });
+    bot.initWatermark(clock - 60_000);
+    await bot.accept(discord.userSays("work", { channel: opts.ch, mention: !opts.dm }));
+    await bot.step();
+    const t1 = buffer.kvGet(`${key}:threadId`)!;
+    t3.complete(t1, t3.threads.get(t1)!.runs.at(-1)!.runId, "done");
+    await bot.step();
+
+    // Send /new with direct mention too (tests wrap-up suppression in silentFeedbackTarget)
+    await bot.accept(discord.userSays("/new", { channel: opts.ch, mention: true }));
+    await bot.step();
+    const wrapMsg = t3.sends().filter((s) => s.threadId === t1).at(-1)!.message!;
+    t3.complete(t1, t3.threads.get(t1)!.runs.at(-1)!.runId, "NO_REPLY");
+    for (let i = 0; i < 6; i++) { await bot.step(); clock += 1_000; }
+    const t2 = buffer.kvGet(`${key}:threadId`)!;
+    await bot.accept(discord.userSays("after reset", { channel: opts.ch, mention: !opts.dm }));
+    await bot.step();
+    const freshMsg = t3.sends().filter((s) => s.threadId === t2)[0].message!;
+    const silentNotes = discord.botPosts().filter((m) => m.content === SILENT_NOTE_TEXT);
+    return { wrapMsg, freshMsg, silentNotes };
+  };
+
+  const thRes = await runScopedNew({
+    ch: "200000000000000122", channelName: "bug-thread",
+    threadContext: { parentId: "100000000000000122", parentName: "Project Alpha", threadName: "bug-thread", isPrivate: false },
+  });
+  assert.ok(thRes.wrapMsg.includes("memory/channels/project-alpha/YYYY-MM-DD.md"), thRes.wrapMsg);
+  assert.ok(thRes.freshMsg.includes("memory/channels/project-alpha/"), thRes.freshMsg);
+  assert.equal(thRes.silentNotes.length, 0, "parameterized wrap-up suppresses silent feedback");
+
+  const dmRes = await runScopedNew({ ch: "300000000000000122", channelName: "dm", dm: true });
+  assert.ok(dmRes.wrapMsg.includes("memory/channels/dm/YYYY-MM-DD.md"), dmRes.wrapMsg);
+  assert.ok(dmRes.freshMsg.includes("memory/channels/dm/"), dmRes.freshMsg);
+  assert.equal(dmRes.silentNotes.length, 0, "DM wrap-up suppresses silent feedback");
+
+  // 5. Schedule handoff on /new sends scoped notesDir into replacement thread
+  const wHandoff = world();
+  const { t1 } = await toWrapup(wHandoff);
+  wHandoff.t3.standingJobs.push({ scheduledTaskId: "job-122", boundThreadId: t1, enabled: true });
+  wHandoff.finish(t1, "NO_REPLY");
+  await wHandoff.steps(3);
+  const t2 = [...wHandoff.t3.threads.keys()].find((id) => id !== t1)!;
+  const handoffMsg = wHandoff.sentTo(t2)[0];
+  assert.ok(handoffMsg.includes("memory/channels/shell-network/"), handoffMsg);
 });

@@ -105,7 +105,9 @@ the channel sees it) starts a reset of that bot's session in that channel. State
 
 1. **drain**: messages before the `/new` go to the old thread as usual; later ones stay buffered, and the unread
    header of these batches stops at the `/new` too.
-2. **wrapup**: the `/new` itself is sent as one batch asking for the daily note (`NEW_WRAPUP_TEXT`).
+2. **wrapup**: the `/new` itself is sent as one batch asking for today's daily note in
+   `memory/channels/<slug>/YYYY-MM-DD.md` (`wrapupText`, #122; Discord threads share their parent channel's folder and
+   DMs use `memory/channels/dm/`).
 3. **archive**: once nothing is open, the thread is idle, replies are posted and the catch-up gate is open, the bridge
    archives the old thread (`t3_thread_organize`, archive only). Then, in one transaction, it records the old thread
    in kv `archived`, stores the replacement title, marks the session fresh and clears the thread binding.
@@ -116,7 +118,8 @@ the channel sees it) starts a reset of that bot's session in that channel. State
 4. **confirm**: once the fresh thread is bound, one confirmation (outbox `new:<message id>`, a reply to the `/new`)
    names the archived thread's title, and `resetSeen` keeps a replay of the same `/new` from starting another reset.
 
-The first batch of the fresh thread starts with a line telling the agent to read its daily notes. A second `/new`
+The first batch of the fresh thread starts with a line (`freshSessionText`, #122) telling the agent to read the latest
+1–2 notes in `memory/channels/<slug>/` when the message depends on earlier work. A second `/new`
 while one is pending is ignored. Nothing is force-cut: a turn that never ends keeps the reset waiting. Archived threads
 stay readable by id in t3, but are excluded from its native search; there is no `/resume` or unarchive yet.
 

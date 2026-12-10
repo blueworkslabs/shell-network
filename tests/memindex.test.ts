@@ -273,3 +273,22 @@ test("ONE TOKEN: a hash, id or path query puts its text hits ahead of meaning-on
   const fused = (await index.tool.call({ query: "a1b2c3d shipped", max_results: 3 })).structuredContent as MemResult;
   assert.ok(fused.matches.some((m) => m.file === "release.md"), "control: with spaces the fusion still finds it");
 });
+
+test("PER-CHANNEL NOTES (#122): notes under channels/<slug>/ (even slug 'sessions') index and search as kind 'note'", async () => {
+  const w = world();
+  w.write("channels/shell-network/2026-12-10.md", "# 2026-12-10\nScoped daily note with token chalphamarker122.\n");
+  w.write("channels/sessions/2026-12-10.md", "# 2026-12-10\nChannel literally named sessions with token chbetamarker122.\n");
+  w.write("sessions/archived-1.md", "user: archived transcript token chsessiongamma122\n");
+
+  const r1 = await w.search("chalphamarker122");
+  assert.equal(r1.matches[0]?.file, "channels/shell-network/2026-12-10.md");
+  assert.equal(r1.matches[0]?.kind, "note");
+
+  const r2 = await w.search("chbetamarker122");
+  assert.equal(r2.matches[0]?.file, "channels/sessions/2026-12-10.md");
+  assert.equal(r2.matches[0]?.kind, "note", "channels/sessions/ does not collide with top-level sessions/");
+
+  const r3 = await w.search("chsessiongamma122");
+  assert.equal(r3.matches[0]?.file, "sessions/archived-1.md");
+  assert.equal(r3.matches[0]?.kind, "session");
+});

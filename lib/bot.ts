@@ -81,7 +81,7 @@ export interface ActiveThreadSummary {
 }
 type Found = { status: "found"; message: DiscordMessage } | { status: "absent" } | { status: "unknown" };
 export interface BotOptions {
-  name: string; conversationKey: string; channelId: string; channelName?: string; threadLabel?: string; botUserId: string | null; botRoleId?: string | null; allowedAuthors: string[]; projectId: string; modelSelection: ModelSelection;
+  name: string; conversationKey: string; channelId: string; channelName?: string; channelNameResolved?: boolean; onChannelNameChange?: (name: string) => void; threadLabel?: string; botUserId: string | null; botRoleId?: string | null; allowedAuthors: string[]; projectId: string; modelSelection: ModelSelection;
   buffer: Buffer; t3: T3Port; discord: DiscordPort; log: Log; now?: () => number;
   typingEveryMs?: number; session?: () => unknown; backfillEveryMs?: number; searchPagesPerStep?: number; stuckLimits?: StuckLimits;
   // Blocking t3 approval/input alert threshold and app location label (#108)
@@ -294,7 +294,7 @@ const PAGE = 100;
 const DISCORD_EPOCH = 1420070400000n;
 const snowflakeAt = (ms: number): bigint => (BigInt(Math.max(0, Math.floor(ms)) ) - DISCORD_EPOCH) << 22n;
 
-export function makeBot({ name, conversationKey, channelId, channelName, threadLabel, botUserId, botRoleId = null, allowedAuthors, projectId, modelSelection, buffer, t3, discord, log, now = () => Date.now(),
+export function makeBot({ name, conversationKey, channelId, channelName, channelNameResolved, onChannelNameChange, threadLabel, botUserId, botRoleId = null, allowedAuthors, projectId, modelSelection, buffer, t3, discord, log, now = () => Date.now(),
   typingEveryMs = 8000, session = () => "offline-test", backfillEveryMs = 60_000, searchPagesPerStep = 20, stuckLimits = DEFAULT_LIMITS_MS,
   pendingRequestAlertMs = DEFAULT_PENDING_REQUEST_ALERT_MS, t3AppLabel = DEFAULT_T3_APP_LABEL,
   silentTurnAlertMs = DEFAULT_SILENT_TURN_ALERT_MS, codexLogPath, lookupCodexRetry = defaultLookupCodexRetry,
@@ -319,15 +319,47 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
     try { await discord.typing(channelId); } catch {}
   };
   const state: { botUserId: string | null } = { botUserId };
+  let currentChannelName: string | undefined = channelName;
+  let currentThreadLabel: string | undefined = threadLabel;
+  let nameResolved = dm || Boolean(threadContext) ? true : (channelNameResolved ?? (channelName !== channelId));
+  let resolveNameInFlight: Promise<void> | null = null;
   // What this bot's Discord tool (bin/discord-tool.ts) works with: the one channel, this bot, the crew it may name,
-  // the cap. Published whenever the bot's own user id is known.
-  const channelMeta = dm
+  // the cap. Published whenever the bot's own user id is known (and re-published when a guild channel name changes, #121).
+  const channelMeta = () => dm
     ? { kind: "dm" as const }
     : threadContext
       ? { kind: threadContext.isPrivate ? "private_thread" as const : "thread" as const, parentId: threadContext.parentId, parentName: threadContext.parentName, ...(threadContext.isPrivate ? {} : { name: threadContext.threadName }) }
-      : { kind: "channel" as const, ...(channelName ? { name: channelName } : {}) };
-  const publishToolConfig = () => { if (state.botUserId && !buffer.kvGet(K("threadClosing"))) buffer.setToolConfig(conversationKey, { channelId, botUserId: state.botUserId, crew: allowedBots, exchangeCap, people: allowedAuthors, channelMeta }); };
+      : { kind: "channel" as const, ...(currentChannelName ? { name: currentChannelName } : {}) };
+  const publishToolConfig = () => { if (state.botUserId && !buffer.kvGet(K("threadClosing"))) buffer.setToolConfig(conversationKey, { channelId, botUserId: state.botUserId, crew: allowedBots, exchangeCap, people: allowedAuthors, channelMeta: channelMeta() }); };
   publishToolConfig();
+  function setChannelName(nextName: string): boolean {
+    if (dm || threadContext) return false;
+    const trimmed = typeof nextName === "string" ? nextName.trim() : "";
+    if (!trimmed) return false;
+    nameResolved = true;
+    if (trimmed === currentChannelName) return false;
+    const previous = currentChannelName ?? null;
+    if (currentThreadLabel === `${name} #${currentChannelName ?? channelId}`) currentThreadLabel = `${name} #${trimmed}`;
+    currentChannelName = trimmed;
+    publishToolConfig();
+    onChannelNameChange?.(trimmed);
+    log.emit("bridge.channel_name_updated", { bot: name, channelId, previous, name: trimmed });
+    return true;
+  }
+  async function maybeResolveChannelName(): Promise<void> {
+    if (nameResolved || dm || threadContext) return;
+    if (resolveNameInFlight) return resolveNameInFlight;
+    resolveNameInFlight = (async () => {
+      try {
+        const ch = await discord.getChannel(channelId);
+        const resolved = typeof ch?.name === "string" ? ch.name.trim() : "";
+        if (resolved) setChannelName(resolved);
+      } catch (e) {
+        log.emit("bridge.channel_name_retry_failed", { bot: name, channelId, error: errText(e) });
+      }
+    })().finally(() => { resolveNameInFlight = null; });
+    return resolveNameInFlight;
+  }
   // catch-up gate: caughtUp = the session token in which the last complete catch-up ran (null = not caught up)
   const catchUp: { caughtUp: unknown; inFlight: Promise<number> | null; lastAt: number } = { caughtUp: null, inFlight: null, lastAt: 0 };
   const gateOpen = () => catchUp.inFlight === null && catchUp.caughtUp !== null && catchUp.caughtUp === session();
@@ -759,7 +791,7 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
     const pendingJobCount = threadsWithJobs.reduce((sum, t) => sum + (t.pendingJobs ?? 0), 0);
     const header = threadContext
       ? `**${name}** in thread "${threadContext.threadName}" (#${threadContext.parentName})`
-      : `**${name}** in #${channelName ?? channelId}`;
+      : `**${name}** in #${currentChannelName ?? channelId}`;
     return [header,
       `Bridge: ${runtimeParts.join("; ")}`,
       `Thread: ${title ? `"${title}"` : "none yet"}, ${state}`,
@@ -1040,6 +1072,7 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
   async function accept(msg: DiscordMessage): Promise<AcceptResult> {
     if (msg?.channel_id !== channelId) return { accepted: false, reason: "other channel" };
     if (buffer.kvGet(K("threadClosing"))) return { accepted: false, reason: "thread closing" };
+    if (!nameResolved) await maybeResolveChannelName();
     const authorId = msg.author?.id;
     const fromBot = Boolean(msg.author?.bot);
     const self = fromBot && authorId === state.botUserId;
@@ -1190,6 +1223,7 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
       }
       catchUp.lastAt = now();
       if (token !== null && token === session()) catchUp.caughtUp = token;
+      if (!nameResolved) await maybeResolveChannelName();
       log.emit("bridge.backfilled", { bot: name, accepted: n, watermark: wm, caughtUp: catchUp.caughtUp !== null });
       return n;
     })();
@@ -1201,7 +1235,7 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
   // crash the thread is found by that title instead of launching a second one. Fail closed: a lookup that cannot be
   // trusted (a listed item without a string title/threadId, or more than one exact match) and a launch answer without
   // a threadId escalate durably (kv `<key>:threadEscalated`) and nothing is launched or sent until a person clears it.
-  const newThreadTitle = () => `${threadLabel ?? name} (bridge ${now().toString(36)})`;
+  const newThreadTitle = () => `${currentThreadLabel ?? name} (bridge ${now().toString(36)})`;
   async function ensureThread(): Promise<string> {
     const known = buffer.kvGet(K("threadId"));
     if (known) return known;
@@ -2681,7 +2715,7 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
     }
     const hint = [threadContext
       ? `[Discord thread: "${threadContext.threadName}" in #${threadContext.parentName} (id ${channelId}); pass this id as \`channel\` to the Discord tools.]`
-      : `[Discord channel: #${channelName ?? channelId} (id ${channelId}); pass this id as \`channel\` to the Discord tools.]`,
+      : `[Discord channel: #${currentChannelName ?? channelId} (id ${channelId}); pass this id as \`channel\` to the Discord tools.]`,
       ...[...bots].map(([id, n]) => `[To address ${n}, write <@${id}>.]`)];
     const toEntry = (addressed: boolean) => (m: { id: string; author_name: string; content: string }) => {
       const prefix = `${m.author_name}: `;
@@ -3033,5 +3067,5 @@ export function makeBot({ name, conversationKey, channelId, channelName, threadL
     }
   }
 
-  return { accept, onMessageUpdate, onMessageDelete, backfill, initWatermark, initWatermarkAt, step, ensureThread, requestNew, requestStop, inspectApproval, isWrongApprovalUser, confirmApproval, cancelApproval, requestClose, reopen, isClosed, status, setBotUserId: (id: string) => { state.botUserId = id; publishToolConfig(); }, state };
+  return { accept, onMessageUpdate, onMessageDelete, backfill, initWatermark, initWatermarkAt, step, ensureThread, requestNew, requestStop, inspectApproval, isWrongApprovalUser, confirmApproval, cancelApproval, requestClose, reopen, isClosed, status, setBotUserId: (id: string) => { state.botUserId = id; publishToolConfig(); }, setChannelName, state };
 }

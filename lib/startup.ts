@@ -71,11 +71,26 @@ export function startBridge({ bot, gateway, startMs, log }: { bot: { initWaterma
 // `wake`, e.g. the exchange-cap notice). Other messages and other channels never wake it. Returns the accept promise
 // (tests); errors are logged, never thrown into the gateway.
 export function gatewayDispatch({ bot, channelId, nudge, log }: {
-  bot: { setBotUserId(id: string): void; accept(d: any): Promise<{ accepted: boolean; wake?: boolean }>; onMessageUpdate?(d: any): boolean; onMessageDelete?(id: string): boolean }; channelId: string; nudge: () => void; log: Log;
+  bot: { setBotUserId(id: string): void; setChannelName?(name: string): boolean | void; accept(d: any): Promise<{ accepted: boolean; wake?: boolean }>; onMessageUpdate?(d: any): boolean; onMessageDelete?(id: string): boolean }; channelId: string; nudge: () => void; log: Log;
 }): (type: string, d: any) => Promise<void> | undefined {
   return (type, d) => {
     if (type === "READY") { bot.setBotUserId(d.user.id); nudge(); return undefined; }
     if (type === "RESUMED") { nudge(); return undefined; }
+    if (type === "CHANNEL_UPDATE") {
+      if (d?.id === channelId && typeof d?.name === "string" && d.name.trim()) {
+        try { bot.setChannelName?.(d.name); } catch (e) { log.emit("bridge.channel_name_error", { channelId, error: errText(e) }); }
+      }
+      return undefined;
+    }
+    if (type === "GUILD_CREATE") {
+      if (Array.isArray(d?.channels)) {
+        const ch = d.channels.find((c: any) => c?.id === channelId && typeof c?.name === "string" && c.name.trim());
+        if (ch) {
+          try { bot.setChannelName?.(ch.name); } catch (e) { log.emit("bridge.channel_name_error", { channelId, error: errText(e) }); }
+        }
+      }
+      return undefined;
+    }
     if (d?.channel_id !== channelId) return undefined;
     if (type === "MESSAGE_UPDATE") {
       try { bot.onMessageUpdate?.(d); } catch (e) { log.emit("bridge.update_error", { sourceMessageId: d?.id ?? null, error: errText(e) }); }

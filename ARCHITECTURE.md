@@ -376,9 +376,16 @@ a timing SLA. No bridge code change was required.
   Because t3 does not update an open tool item's `updatedAt` while output streams, a real `⚠️ Stuck, needs help` alert
   fires once the same item has stayed open past a longer configurable limit (`BRIDGE_LONG_TOOL_STUCK_MS`, default 2 h),
   with the usual no-mention outbox path, restart withdrawal, and `✅` reply clear when the tool or turn finishes.
-- **Watchdog**: findings need the same condition in two snapshots at least 60 s apart.
-  - Held queue: `queue.resume`, up to 3 times, 2 min apart, then a notice.
-  - Every action is recorded before it is taken.
+- **Watchdog** (#129) uses one read-only shell subscription. A thread update requests a fresh projection on
+  the next tick. Startup, new bindings and shell catch-up after reconnect also trigger fresh reads. Changes
+  coalesce per thread. Queued work and failed reads get checked again each tick.
+  - Idle bindings rotate through ten fallback slots. Even with a missed update or a disconnected stream, a
+    binding gets checked within ten ticks. At the default 30 s interval that is at most 5 min of timer waits
+    to discover a hold and 6 min to confirm it. Tick processing and network time add to those waits. Failed
+    reads cannot confirm a hold, so the bound assumes successful reads.
+  - Two fresh projections of the same thread at least 60 s apart must show the same explicitly held queued
+    runs, even if a newer run completed. A cleared or changed hold resets confirmation. Each `queue.resume`
+    is recorded before dispatch, with up to three attempts spaced at least 2 min apart, then one notice.
 
 - **Refused posts** (#55): a post Discord answers with 400, 403, 404 or 413 was not created; it goes back to pending
   and is tried again on the next step, and after 3 refusals it is dropped so the queue moves on. What waited for it is

@@ -2,7 +2,8 @@
 // `orchestration.subscribeShell` stream over its WebSocket, with the read-only session the projection reads use
 // (T1_PUSH_TOKEN, orchestration:read). Only `thread.updated` for the watched thread wakes; nothing from the stream is
 // trusted beyond "something changed" — the step then reads t3 itself. Every (re)connect wakes once after t3's catch-up
-// marker, since changes may have been missed while disconnected. Any close, error, Exit or failed ticket reconnects
+// marker (no thread id), since changes may have been missed while disconnected. Updates carry the changed id.
+// Any close, error, Exit or failed ticket reconnects
 // with backoff; stop() is final. Read-only: this module sends nothing but the subscription, Acks and Pongs.
 import { readFileSync } from "node:fs";
 import { errText } from "./log.ts";
@@ -19,7 +20,7 @@ export interface ShellWatchDeps {
 interface WsLike { addEventListener(type: string, fn: (e: any) => void): void; send(data: string): void; close(): void }
 
 export function shellWatch({ origin, tokenPath, threadId, hasThread, onChange, log, deps = {}, backoffMs = (n: number) => Math.min(60_000, 1000 * 2 ** n) }: {
-  origin: string; tokenPath: string; threadId?: () => string | null; hasThread?: (id: string) => boolean; onChange: () => void; log: Log; deps?: ShellWatchDeps; backoffMs?: (failures: number) => number;
+  origin: string; tokenPath: string; threadId?: () => string | null; hasThread?: (id: string) => boolean; onChange: (threadId?: string) => void; log: Log; deps?: ShellWatchDeps; backoffMs?: (failures: number) => number;
 }) {
   const matches = hasThread ?? ((id: string) => id === threadId?.());
   const fetch = deps.fetch ?? globalThis.fetch;
@@ -76,7 +77,7 @@ export function shellWatch({ origin, tokenPath, threadId, hasThread, onChange, l
             log.emit("bridge.shell_watch_live", { connects: state.connects });
             onChange();
           } else if (item?.kind === "thread.updated" && state.synchronized && typeof item.thread?.id === "string" && matches(item.thread.id)) {
-            onChange();
+            onChange(item.thread.id);
           }
         }
       });

@@ -30,12 +30,12 @@ function rig({ ticketStatus = 200 } = {}) {
     return new Response(JSON.stringify({ ticket: "tk" }), { status });
   }) as unknown as typeof globalThis.fetch;
   let thread: string | null = "thread-gem";
-  let wakes = 0;
+  const changes: (string | undefined)[] = [];
   const log = memoryLog();
-  const w = shellWatch({ origin: "http://t3.local:3773", tokenPath, threadId: () => thread, onChange: () => { wakes++; }, log,
+  const w = shellWatch({ origin: "http://t3.local:3773", tokenPath, threadId: () => thread, onChange: (id) => changes.push(id), log,
     deps: { fetch, WebSocket: Sock as never, setTimer: (fn, ms) => seen.timers.push({ fn, ms }) } });
   const flush = () => new Promise((r) => setImmediate(r));
-  return { w, seen, log, flush, wakes: () => wakes, setThread: (t: string | null) => { thread = t; }, setStatus: (s: number) => { status = s; } };
+  return { w, seen, log, flush, changes, wakes: () => changes.length, setThread: (t: string | null) => { thread = t; }, setStatus: (s: number) => { status = s; } };
 }
 
 test("SHELL WATCH: read-only ticket, one subscribeShell request, Ack/Pong; wakes after catch-up and on its own thread's updates only", async () => {
@@ -53,7 +53,7 @@ test("SHELL WATCH: read-only ticket, one subscribeShell request, Ack/Pong; wakes
   assert.equal(r.wakes(), 1, "one wake after catch-up");
   s.chunk({ kind: "thread.updated", thread: { id: "thread-other" } });
   s.chunk({ kind: "thread.updated", thread: { id: "thread-gem" } });
-  assert.equal(r.wakes(), 2);
+  assert.deepEqual(r.changes, [undefined, "thread-gem"]);
   s.frame({ _tag: "Ping" });
   assert.deepEqual(s.out.filter((m) => m._tag !== "Request").map((m) => m._tag), ["Ack", "Ack", "Ack", "Ack", "Pong"]);
   r.setThread(null); // no thread yet: nothing matches
@@ -79,7 +79,7 @@ test("SHELL WATCH: close, error, Exit and a refused ticket reconnect with growin
   await r.flush();
   const s2 = r.seen.sockets[1];
   s2.chunk({ kind: "synchronized" });
-  assert.equal(r.wakes(), 2, "a wake after the reconnect's catch-up");
+  assert.deepEqual(r.changes, [undefined, undefined], "each catch-up invalidates all watched threads");
   s2.frame({ _tag: "Exit", requestId: "1", exit: { _tag: "Failure" } });
   assert.deepEqual(r.seen.timers.map((t) => t.ms), [1000, 2000, 1000], "backoff resets after a live connection");
   r.w.stop();

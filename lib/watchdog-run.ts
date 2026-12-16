@@ -6,13 +6,13 @@
 // longer restarts t3.
 // Every action is recorded before it is taken (watchdog_action), results after. Notices go into the bridge DB and are
 // posted by the bridge (the watchdog has no Discord access). No ids or paths in notice texts.
-import { detect, type Finding, type Snapshot } from "./watchdog.ts";
+import { detect, observe, type Finding, type Observation, type SnapshotRun } from "./watchdog.ts";
 import { errText } from "./log.ts";
 import type { Buffer } from "./buffer.ts";
 import type { Log } from "./types.ts";
 
 export interface WatchdogDeps {
-  snapshot(watchedThreads: string[]): Promise<Snapshot>;
+  readRuns(threadId: string): Promise<SnapshotRun[]>;
   resumeQueue(threadId: string, commandId: string): Promise<unknown>;
   store: Buffer;
   log: Log;
@@ -25,10 +25,30 @@ export interface WatchdogDeps {
 // bot = a conversation key (`<bot>.<channel id>`, lib/bots.ts): the notice names the bot only
 const label = (bot: string) => bot.charAt(0).toUpperCase() + bot.split(".")[0].slice(1);
 
-export function makeWatchdog({ snapshot, resumeQueue, store, log, now = () => Date.now(), newId = () => crypto.randomUUID(),
+// Stable slots spread the fallback work even when bindings are added or removed.
+const FALLBACK_TICKS = 10;
+interface WatchedThread {
+  bot: string;
+  slot: number;
+  dirty: boolean;
+  hold?: Observation;
+}
+
+export function makeWatchdog({ readRuns, resumeQueue, store, log, now = () => Date.now(), newId = () => crypto.randomUUID(),
   graceMs = 60_000, resumeRetryMs = 2 * 60_000, maxResumes = 3 }: WatchdogDeps) {
-  let prev: Snapshot | null = null;
+  const watched = new Map<string, WatchedThread>();
+  let slot = 0, nextSlot = 0;
   const keyOf = (f: Finding) => `held-queue:${f.threadId}:${f.heldRunIds.join(",")}`;
+
+  // The shell stream is a hint only. Its catch-up marker invalidates all bindings after a disconnect.
+  function onChange(threadId?: string) {
+    if (threadId === undefined) {
+      for (const state of watched.values()) state.dirty = true;
+    } else {
+      const state = watched.get(threadId);
+      if (state) state.dirty = true;
+    }
+  }
 
   async function onHeld(f: Finding, bot: string): Promise<string> {
     const key = keyOf(f);
@@ -53,18 +73,50 @@ export function makeWatchdog({ snapshot, resumeQueue, store, log, now = () => Da
     }
   }
 
+  async function check(threadId: string, state: WatchedThread): Promise<Finding | undefined> {
+    // Clear before awaiting so a change during the read schedules another check.
+    state.dirty = false;
+    let runs: SnapshotRun[];
+    try {
+      runs = await readRuns(threadId);
+    } catch (e) {
+      state.dirty = true;
+      log.emit("watchdog.read_failed", { thread: threadId, error: errText(e) });
+      return;
+    }
+    if (store.kvGet(`${state.bot}:threadId`) !== threadId) {
+      watched.delete(threadId);
+      return;
+    }
+    // A newer hint may mean this projection predates a release. Recheck before acting on a hold.
+    const changedDuringRead = state.dirty;
+    state.dirty ||= runs.some((r) => r.status === "queued");
+    const { pending, confirmed } = detect(state.hold, observe(threadId, runs, now()), graceMs);
+    if (confirmed && changedDuringRead) return;
+    state.hold = pending;
+    return confirmed;
+  }
+
   async function tick(): Promise<{ findings: Finding[]; outcomes: string[] }> {
-    const bots = store.botThreads();
-    const botOf = new Map(bots.map((b) => [b.threadId, b.bot]));
-    const cur = await snapshot(bots.map((b) => b.threadId));
-    if (!prev) { prev = cur; return { findings: [], outcomes: [] }; }
-    if (cur.at - prev.at < graceMs) return { findings: [], outcomes: [] };
-    const findings = detect(prev, cur, { graceMs }).filter((f) => botOf.has(f.threadId)); // bots' threads only
-    prev = cur;
+    const bindings = new Map(store.botThreads().map(({ threadId, bot }) => [threadId, bot]));
+    for (const [id, state] of watched) {
+      if (bindings.get(id) !== state.bot) watched.delete(id);
+    }
+    for (const [id, bot] of bindings) {
+      if (!watched.has(id)) watched.set(id, { bot, dirty: true, slot: nextSlot++ % FALLBACK_TICKS });
+    }
+    const findings: Finding[] = [];
     const outcomes: string[] = [];
-    for (const f of findings) outcomes.push(await onHeld(f, botOf.get(f.threadId)!));
+    for (const [id, state] of watched) {
+      if (!state.dirty && state.slot !== slot) continue;
+      const finding = await check(id, state);
+      if (!finding) continue;
+      findings.push(finding);
+      outcomes.push(await onHeld(finding, state.bot));
+    }
+    slot = (slot + 1) % FALLBACK_TICKS;
     if (findings.length) log.emit("watchdog.tick", { findings: findings.map(keyOf), outcomes });
     return { findings, outcomes };
   }
-  return { tick };
+  return { tick, onChange, hasThread: (id: string) => watched.has(id) };
 }

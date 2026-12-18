@@ -1,5 +1,7 @@
 # Architecture
 
+See also: [Checkpoint inbox proposal](docs/checkpoint-inbox.md) (design only; current delivery remains queue-only).
+
 ## Processes
 
 ```

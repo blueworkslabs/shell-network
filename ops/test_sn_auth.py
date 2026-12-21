@@ -59,10 +59,12 @@ class Renewal(unittest.TestCase):
                 path.chmod(0o600)
             cli = root / "t3"
             cli.write_text("""#!/usr/bin/env python3
-import json, sys
+import json, os, sys
 args = sys.argv
 with open('issues', 'a') as log:
     print('issued', file=log)
+if 'shell-network-approval-one' in args and os.path.exists('bad-approval'):
+    args.extend(['--scope', 'terminal:operate'])
 print(json.dumps(dict(credential='private-fixture', token='private-fixture',
     sessionId=args[args.index('--label')+1], expiresAt='2099-01-01T00:00:00Z',
     scopes=[args[i+1] for i,v in enumerate(args) if v=='--scope'])))
@@ -100,6 +102,12 @@ print(json.dumps(dict(credential='private-fixture', token='private-fixture',
             self.assertEqual(before, {p: p.read_bytes() for p in files.iterdir()})
             self.assertFalse((root / "reloads").exists())
             server.scope = SCOPE
+            bad = root / "bad-approval"
+            bad.touch()
+            run("renew", False)
+            self.assertEqual(before, {p: p.read_bytes() for p in files.iterdir()})
+            self.assertFalse((root / "reloads").exists())
+            bad.unlink()
             run("renew", False)  # service manager unavailable after replacement
             for path in before:
                 self.assertIn(b"private-fixture", path.read_bytes())

@@ -379,3 +379,64 @@ inhibitor request; the operator confirmed the Access denied warning stopped on
 subsequent work. This is appropriate for an always-on VM, not a recommendation to
 disable sleep protection on a laptop. Provider-ID migration remains separate from
 these warning settings (closed under [#67](https://github.com/blueworkslabs/shell-network/issues/67)).
+
+## Local grant renewal (optional, T3 0.1.11)
+
+Use `ops/sn-auth` on the same trusted Linux host and user as T3. It maintains **existing**
+grants only, not Discord, browser or model-provider logins. Python 3.11+, T3 CLI on PATH,
+private secrets directory (0700, files 0600), and systemd user services are required.
+Configure the exact T3 data directory and local IPv4 HTTP origin (no path), not a public URL.
+The origin must be the trusted local T3 listener; pairing codes go to that service.
+
+Install the executable separately from bridge releases. Example private wrapper in
+`~/.local/bin/sn-auth` (make executable, substitute deployment paths and bot keys):
+```sh
+#!/bin/sh
+export PATH="$HOME/.local/bin:/usr/bin:/bin"
+exec "$HOME/.local/lib/t3-bridge-ops/sn-auth" "${1:-status}" \
+  --base "$HOME/.local/state/t3/data" --origin http://127.0.0.1:3773 \
+  --secrets "$HOME/.config/t3-bridge/secrets" \
+  --bridge first --bridge second --approval first
+```
+List **every** shared consumer with --bridge. Include --approval only for bots already
+configured for approvals. Run `sn-auth status` before `sn-auth renew`. Supported layout:
+- mcp-token.json: full-access MCP with orchestration read + operate, settings write and source-control write.
+- ws-session.json: orchestration read; watchdog-operate.json: read + operate.
+- approval-KEY.json: operate only, separate per selected bot.
+
+If your grants differ, do not broaden them to use this job. Every WS grant needs its unrevoked
+session record in the local T3 statev2 database (read-only); missing records require manual setup.
+Renewal checks expiry, not login validity. Disable the timer before deliberately revoking
+access. Back up files privately before first use.
+
+For scheduled checks, install these two user units:
+```ini
+# ~/.config/systemd/user/sn-auth.service
+[Unit]
+Description=Renew local Shell Network grants
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/sn-auth renew
+UMask=0077
+TimeoutStartSec=10min
+```
+```ini
+# ~/.config/systemd/user/sn-auth.timer
+[Timer]
+OnCalendar=*-*-* 04,16:00:00
+Persistent=true
+[Install]
+WantedBy=timers.target
+```
+Run `systemctl --user daemon-reload` then `systemctl --user enable --now sn-auth.timer`.
+Within five days of expiry the job issues new scoped sessions (30 days; MCP lifetime set by T3).
+It validates the batch before replacing files individually by rename. It briefly restarts
+active t3-KEY-bridge and t3-watchdog services to pick up cached credentials, not T3 itself.
+Use a quiet window. Inactive services stay stopped. A pending marker retries the reload after
+interruption. No replacements or pending reload means no restart.
+
+Check `journalctl --user -u sn-auth.service`, `sn-auth status`, service state, fresh bridge
+reads and watchdog snapshots. On failure check paths, file permissions, T3 availability and
+grant scopes; rerun renew after correction. Do not print tokens. If rolling back, stop the
+timer, restore only still-valid files and restart affected consumers. Issuance does not
+revoke earlier grants; unused grants expire normally.

@@ -25,3 +25,4 @@ jobs:
           node-version: 24
       - run: npm ci --no-audit --no-fund
       - run: npm test
+      - run: python3 ops/test_sn_auth.py
